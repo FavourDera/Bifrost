@@ -1,0 +1,6 @@
+{
+  "name": "BIFROST",
+  "description": "Cross-platform peer-to-peer device discovery, encrypted folder browsing, and resumable chunked file transfer.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
