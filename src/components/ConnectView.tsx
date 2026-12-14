@@ -64,12 +64,14 @@ export function ConnectView({
   const [fingerprintInput, setFingerprintInput] = useState('');
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanSuccess, setScanSuccess] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
   const [cameraActive, setCameraActive] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scanLockedRef = useRef(false);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -96,21 +98,28 @@ export function ConnectView({
       if (cancelled) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
+      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && !scanLockedRef.current) {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(img.data, img.width, img.height);
+          const code = jsQR(img.data, img.width, img.height, {
+            inversionAttempts: 'attemptBoth',
+          });
           if (code && code.data) {
+            scanLockedRef.current = true;
+            setSending(true);
+            setScanError(null);
             onPairFromQr(code.data).then((res) => {
+              setSending(false);
               if (res.ok) {
-                setScanSuccess('QR identity verified. Signaling device...');
+                setScanSuccess('Pair request sent! Tap Approve on the other device.');
                 setScanError(null);
                 stopCamera();
               } else {
+                scanLockedRef.current = false;
                 setScanError(res.error || 'Invalid QR code.');
               }
             });
@@ -131,6 +140,7 @@ export function ConnectView({
   const startCamera = async () => {
     setScanError(null);
     setScanSuccess(null);
+    scanLockedRef.current = false;
     if (!navigator.mediaDevices?.getUserMedia) {
       setScanError('Camera unavailable. Upload a QR image or use Credentials.');
       return;
@@ -158,18 +168,28 @@ export function ConnectView({
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = async () => {
+      const maxDim = 900;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
       const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
+      canvas.width = w;
+      canvas.height = h;
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(imageData.data, imageData.width, imageData.height);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const imageData = ctx.getImageData(0, 0, w, h);
+        const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+          inversionAttempts: 'attemptBoth',
+        });
         if (decoded?.data) {
+          setSending(true);
           const res = await onPairFromQr(decoded.data);
+          setSending(false);
           if (res.ok) {
-            setScanSuccess('QR image decoded. Sending pairing signal...');
+            setScanSuccess('Pair request sent! Tap Approve on the other device.');
           } else {
             setScanError(res.error || 'Unrecognized QR identity.');
           }
@@ -186,9 +206,11 @@ export function ConnectView({
     e.preventDefault();
     setScanError(null);
     setScanSuccess(null);
+    setSending(true);
     const res = await onPairFromQr(manualUri);
+    setSending(false);
     if (res.ok) {
-      setScanSuccess('Pairing signal sent. Waiting for nearby device to accept...');
+      setScanSuccess('Pair request sent! Tap Approve on the other device.');
       setManualUri('');
     } else {
       setScanError(res.error || 'Invalid BIFROST QR identity.');
@@ -199,13 +221,15 @@ export function ConnectView({
     e.preventDefault();
     setScanError(null);
     setScanSuccess(null);
+    setSending(true);
     const res = await onPairWithCredentials({
       localAddress: hostInput,
       deviceId: deviceIdInput,
       publicKeyFingerprint: fingerprintInput,
     });
+    setSending(false);
     if (res.ok) {
-      setScanSuccess('Signal sent to nearby device. Waiting for approval...');
+      setScanSuccess('Pair request sent! Tap Approve on the other device.');
     } else {
       setScanError(res.error || 'Failed to signal device with these credentials.');
     }
@@ -415,14 +439,15 @@ export function ConnectView({
                 type="text"
                 value={manualUri}
                 onChange={(e) => setManualUri(e.target.value)}
-                placeholder="Paste unique QR URL, bifrost:// URI, or JSON..."
-                className="flex-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-4 py-2 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                placeholder="Paste unique code, Device ID, Fingerprint, or copied text..."
+                className="flex-1 min-w-0 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-4 py-2 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
               />
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-full transition-colors whitespace-nowrap shrink-0"
+                disabled={sending}
+                className="px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-full transition-colors whitespace-nowrap shrink-0"
               >
-                Connect
+                {sending ? 'Sending...' : 'Connect'}
               </button>
             </form>
 
@@ -475,9 +500,10 @@ export function ConnectView({
 
             <button
               type="submit"
-              className="w-full py-2.5 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-full transition-colors"
+              disabled={sending}
+              className="w-full py-2.5 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-full transition-colors"
             >
-              Send Pair Signal
+              {sending ? 'Sending...' : 'Send Pair Signal'}
             </button>
           </form>
         )}

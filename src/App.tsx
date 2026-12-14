@@ -14,15 +14,16 @@ import { OnboardingScreen } from './components/OnboardingScreen';
 import { QrIdentityModal } from './components/QrIdentityModal';
 import { QrScannerModal } from './components/QrScannerModal';
 import { SendView } from './components/SendView';
-import { TransfersView } from './components/TransfersView';
+import { TransfersDrawer } from './components/TransfersDrawer';
 import { UserView, type AccountSubPage } from './components/UserView';
 import { useBifrostEngine } from './core/useBifrostEngine';
 import type { ColorPalette, DevicePermissions, FileEntry, ThemeMode } from './core/types';
 
-type NavTab = 'user' | 'send' | 'transfers' | 'devices';
+type NavTab = 'user' | 'send' | 'devices';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('user');
+  const [showTransfersDrawer, setShowTransfersDrawer] = useState(false);
   const [accountSubPage, setAccountSubPage] = useState<AccountSubPage>('home');
   const [showQrModal, setShowQrModal] = useState(false);
   const [showScannerModal, setShowScannerModal] = useState(false);
@@ -39,12 +40,14 @@ export default function App() {
     root.setAttribute('data-palette', engine.settings.palette);
   }, [engine.settings.theme, engine.settings.palette]);
 
-  // Auto-pair when opened via an external camera scanning a BIFROST QR URL (?pair_id=...)
+  // Auto-pair when opened via an external camera scanning a BIFROST QR URL (?pid=... or ?pair_id=...)
   useEffect(() => {
     if (handledUrlPairRef.current) return;
-    if (!engine.identity || !engine.userProfile || !engine.wsConnected) return;
+    if (!engine.identity || !engine.userProfile) return;
     const params = new URLSearchParams(window.location.search);
-    if (!params.get('pair_id') && !params.get('pair_fp')) return;
+    if (!params.get('pid') && !params.get('pair_id') && !params.get('pfp') && !params.get('pair_fp')) {
+      return;
+    }
     handledUrlPairRef.current = true;
     const currentUrl = window.location.href;
     window.history.replaceState({}, '', window.location.pathname);
@@ -56,16 +59,17 @@ export default function App() {
         setActiveTab('user');
       }
     });
-  }, [engine.identity, engine.pairFromQrString, engine.setSessionNotice, engine.userProfile, engine.wsConnected]);
+  }, [engine.identity, engine.pairFromQrString, engine.setSessionNotice, engine.userProfile]);
 
-  // Automatically flush queued files once peer connection is established
+  // Close scanner modal and flush queued files once peer connection is established
   useEffect(() => {
-    if (!engine.activeSession || pendingSendFiles.length === 0) return;
+    if (!engine.activeSession) return;
+    setShowScannerModal(false);
+    if (pendingSendFiles.length === 0) return;
     const filesToSend = pendingSendFiles;
     setPendingSendFiles([]);
     setSelectedFileIds(new Set());
-    setShowScannerModal(false);
-    setActiveTab('transfers');
+    setShowTransfersDrawer(true);
     void (async () => {
       for (const file of filesToSend) {
         await engine.sendFileToConnectedPeer(file);
@@ -110,7 +114,9 @@ export default function App() {
   ).length;
 
   const isConnected = Boolean(engine.activeSession);
-  const showTransfersDock = isConnected || activeTransfersCount > 0;
+  const hasSelectedInSend = activeTab === 'send' && selectedFileIds.size > 0;
+  const canOpenTransfers = isConnected || activeTransfersCount > 0;
+  const showTransfersDock = canOpenTransfers && !hasSelectedInSend;
 
   const handleToggleSelectFile = useCallback((id: string) => {
     setSelectedFileIds((prev) => {
@@ -125,7 +131,8 @@ export default function App() {
     async (files: FileEntry[]) => {
       if (files.length === 0) return;
       if (engine.activeSession) {
-        setActiveTab('transfers');
+        setSelectedFileIds(new Set());
+        setShowTransfersDrawer(true);
         for (const file of files) {
           await engine.sendFileToConnectedPeer(file);
         }
@@ -150,24 +157,29 @@ export default function App() {
   };
 
   const openConnectInUser = () => {
+    setShowTransfersDrawer(false);
     setAccountSubPage('connect');
     setActiveTab('user');
   };
 
   const handleCenterDockClick = () => {
-    // When connected or transferring, center Transfers icon opens the Transfers page
-    if (showTransfersDock) {
-      setActiveTab('transfers');
+    // When items are selected on Send, Send button sends the selected items
+    if (hasSelectedInSend) {
+      const selected = engine.localFiles.filter((f) => selectedFileIds.has(f.id));
+      if (selected.length > 0) {
+        void handleSendFiles(selected);
+        return;
+      }
+    }
+
+    // When connected or transfer active and nothing is selected to send, pull up the Transfers menu
+    if (canOpenTransfers) {
+      setShowTransfersDrawer((prev) => !prev);
       return;
     }
 
-    // If already on Send with selected files and not connected, trigger in-app QR camera scanner
+    // Not connected yet: on Send tap opens QR scanner; from other tabs navigates to Send
     if (activeTab === 'send') {
-      const selected = engine.localFiles.filter((f) => selectedFileIds.has(f.id));
-      if (selected.length > 0) {
-        handleRequireConnection(selected);
-        return;
-      }
       setShowScannerModal(true);
       return;
     }
@@ -188,7 +200,12 @@ export default function App() {
     return <OnboardingScreen onComplete={engine.saveUserProfile} />;
   }
 
-  const centerActive = activeTab === 'send' || activeTab === 'transfers';
+  const centerActive = showTransfersDrawer || activeTab === 'send';
+  const centerBadgeCount = showTransfersDock
+    ? activeTransfersCount
+    : hasSelectedInSend
+      ? selectedFileIds.size
+      : 0;
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col">
@@ -245,7 +262,7 @@ export default function App() {
       </header>
 
       {/* Main Content flowing freely past the floating dock with generous scroll clearance */}
-      <main className="flex-1 w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-7 sm:pt-9 pb-28 space-y-6">
+      <main className="flex-1 w-full max-w-[1160px] mx-auto px-5 sm:px-8 pt-7 sm:pt-9 pb-36 space-y-6">
         {engine.sessionNotice && (
           <div className="flex items-center justify-between gap-4 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-4 py-2.5 text-xs text-[var(--text-primary)]">
             <span>{engine.sessionNotice}</span>
@@ -310,18 +327,6 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'transfers' && (
-          <TransfersView
-            transfers={engine.transfers}
-            onPause={engine.pauseTransfer}
-            onResume={engine.resumeTransfer}
-            onCancel={engine.cancelTransfer}
-            onResolveConflict={engine.finalizeInboundTransfer}
-            onClearHistory={engine.clearCompletedTransfers}
-            onNavigateSend={() => setActiveTab('send')}
-          />
-        )}
-
         {activeTab === 'devices' && (
           <DevicesView
             identity={engine.identity}
@@ -346,31 +351,47 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
+              setShowTransfersDrawer(false);
               setAccountSubPage('home');
               setActiveTab('user');
             }}
             aria-label="Account"
             title="Account"
-            aria-current={activeTab === 'user' ? 'page' : undefined}
+            aria-current={activeTab === 'user' && !showTransfersDrawer ? 'page' : undefined}
             className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-full transition-transform active:scale-95 shrink-0"
           >
             <span
               className={`relative flex items-center justify-center w-12 h-9 rounded-full transition-colors duration-150 ${
-                activeTab === 'user'
+                activeTab === 'user' && !showTransfersDrawer
                   ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                   : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
-              <User className="w-[18px] h-[18px]" strokeWidth={activeTab === 'user' ? 2.2 : 1.75} />
+              <User
+                className="w-[18px] h-[18px]"
+                strokeWidth={activeTab === 'user' && !showTransfersDrawer ? 2.2 : 1.75}
+              />
             </span>
           </button>
 
-          {/* Center: Send <-> Transfers (smoothly morphs when connected or transfer active) */}
+          {/* Center: Send <-> Transfers (shows Send when items selected in Send; otherwise Transfers when connected) */}
           <button
             type="button"
             onClick={handleCenterDockClick}
-            aria-label={showTransfersDock ? 'Transfers' : 'Send'}
-            title={showTransfersDock ? 'Transfers' : 'Send'}
+            aria-label={
+              showTransfersDock
+                ? 'Transfers'
+                : hasSelectedInSend
+                  ? `Send ${selectedFileIds.size} selected`
+                  : 'Send'
+            }
+            title={
+              showTransfersDock
+                ? 'Transfers'
+                : hasSelectedInSend
+                  ? `Send ${selectedFileIds.size} selected`
+                  : 'Send'
+            }
             aria-current={centerActive ? 'page' : undefined}
             className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-full transition-transform active:scale-95 shrink-0"
           >
@@ -404,15 +425,15 @@ export default function App() {
                   >
                     <Send
                       className="w-[18px] h-[18px]"
-                      strokeWidth={activeTab === 'send' ? 2.2 : 1.75}
+                      strokeWidth={centerActive || hasSelectedInSend ? 2.2 : 1.75}
                     />
                   </motion.span>
                 )}
               </AnimatePresence>
 
-              {activeTransfersCount > 0 && (
+              {centerBadgeCount > 0 && (
                 <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[10px] font-mono tabular-nums text-[var(--accent-text)] flex items-center justify-center">
-                  {activeTransfersCount}
+                  {centerBadgeCount}
                 </span>
               )}
             </span>
@@ -421,27 +442,49 @@ export default function App() {
           {/* Right: Devices Icon */}
           <button
             type="button"
-            onClick={() => setActiveTab('devices')}
+            onClick={() => {
+              setShowTransfersDrawer(false);
+              setActiveTab('devices');
+            }}
             aria-label="Devices"
             title="Devices"
-            aria-current={activeTab === 'devices' ? 'page' : undefined}
+            aria-current={activeTab === 'devices' && !showTransfersDrawer ? 'page' : undefined}
             className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded-full transition-transform active:scale-95 shrink-0"
           >
             <span
               className={`relative flex items-center justify-center w-12 h-9 rounded-full transition-colors duration-150 ${
-                activeTab === 'devices'
+                activeTab === 'devices' && !showTransfersDrawer
                   ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                   : 'bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Laptop
                 className="w-[18px] h-[18px]"
-                strokeWidth={activeTab === 'devices' ? 2.2 : 1.75}
+                strokeWidth={activeTab === 'devices' && !showTransfersDrawer ? 2.2 : 1.75}
               />
             </span>
           </button>
         </div>
       </nav>
+
+      {/* Draggable Top-to-Bottom Transfers Menu */}
+      <AnimatePresence>
+        {showTransfersDrawer && (
+          <TransfersDrawer
+            transfers={engine.transfers}
+            onPause={engine.pauseTransfer}
+            onResume={engine.resumeTransfer}
+            onCancel={engine.cancelTransfer}
+            onResolveConflict={engine.finalizeInboundTransfer}
+            onClearHistory={engine.clearCompletedTransfers}
+            onNavigateSend={() => {
+              setShowTransfersDrawer(false);
+              setActiveTab('send');
+            }}
+            onClose={() => setShowTransfersDrawer(false)}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Explicit Connection Approval Modal */}
       {engine.incomingPair && (

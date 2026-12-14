@@ -229,17 +229,16 @@ export function buildPermanentQrPayload(
   identity: DeviceIdentity,
   localHostAddress?: string
 ): string {
-  // Permanent QR identity: usable local-network URL containing public identity only (never passwords or reusable tokens)
+  // Compact local-network/host URL containing public identity only (fits crisp, fast-scanning QR modules)
   const fallbackOrigin =
     typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const host = normalizeLocalHostUrl(localHostAddress || '') || fallbackOrigin;
+  const compactFp = normalizeFingerprint(identity.publicKeyFingerprint);
   const params = new URLSearchParams({
-    pair_id: identity.deviceId,
-    pair_name: identity.deviceName,
-    pair_os: identity.platform,
-    pair_fp: identity.publicKeyFingerprint,
-    pair_host: host,
-    pair_cap: identity.capabilities.join(','),
+    pid: identity.deviceId,
+    pfp: compactFp,
+    pn: identity.deviceName.slice(0, 32),
+    po: identity.platform,
   });
   return `${host}/?${params.toString()}`;
 }
@@ -257,46 +256,107 @@ export function parseQrPayload(raw: string): ParsedQrIdentity | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // Support actionable HTTP(S) local-host pairing URLs (from QR scan or external camera)
+  // 1. Multi-line credentials text pasted from the "Copy" button
+  if (
+    trimmed.includes('Device ID:') ||
+    trimmed.includes('Key Fingerprint:') ||
+    trimmed.includes('Unique Code:')
+  ) {
+    const hostMatch = trimmed.match(/Local Host Address:\s*(\S+)/i);
+    const idMatch = trimmed.match(/Device ID:\s*(\S+)/i);
+    const fpMatch = trimmed.match(/Key Fingerprint:\s*([A-Fa-f0-9:]+)/i);
+    const codeMatch = trimmed.match(/Unique Code:\s*(\S+)/i);
+
+    if (codeMatch?.[1]) {
+      const fromCode = parseQrPayload(codeMatch[1]);
+      if (fromCode) {
+        if (hostMatch?.[1] && !fromCode.localAddress) {
+          fromCode.localAddress = normalizeLocalHostUrl(hostMatch[1]);
+        }
+        return fromCode;
+      }
+    }
+
+    const parsedId = idMatch?.[1]?.trim() || '';
+    const parsedFp = fpMatch?.[1]?.trim() || '';
+    const parsedHost = hostMatch?.[1] ? normalizeLocalHostUrl(hostMatch[1]) : undefined;
+    if (parsedId || parsedFp || parsedHost) {
+      return {
+        deviceId: parsedId.toLowerCase(),
+        deviceName: 'BIFROST Device',
+        platform: 'web',
+        publicKeyFingerprint: parsedFp,
+        localAddress: parsedHost,
+        capabilities: ['resumable-transfer'],
+      };
+    }
+  }
+
+  // 2. Actionable HTTP(S) pairing URLs (compact ?pid= or legacy ?pair_id= or direct host URL)
   if (/^https?:\/\//i.test(trimmed)) {
     try {
       const url = new URL(trimmed);
-      const deviceId = url.searchParams.get('pair_id') || url.searchParams.get('id');
-      const fp = url.searchParams.get('pair_fp') || url.searchParams.get('fp') || '';
-      if (deviceId || fp) {
-        return {
-          deviceId: deviceId || '',
-          deviceName:
-            url.searchParams.get('pair_name') || url.searchParams.get('name') || 'BIFROST Device',
-          platform:
-            ((url.searchParams.get('pair_os') || url.searchParams.get('os')) as PlatformType) ||
-            'web',
-          publicKeyFingerprint: fp,
-          localAddress: normalizeLocalHostUrl(
-            url.searchParams.get('pair_host') || url.searchParams.get('host') || url.origin
-          ),
-          capabilities: (url.searchParams.get('pair_cap') || url.searchParams.get('cap') || '')
-            .split(',')
-            .filter(Boolean),
-        };
-      }
+      const deviceId =
+        url.searchParams.get('pid') ||
+        url.searchParams.get('pair_id') ||
+        url.searchParams.get('id') ||
+        '';
+      const rawFp =
+        url.searchParams.get('pfp') ||
+        url.searchParams.get('pair_fp') ||
+        url.searchParams.get('fp') ||
+        '';
+      const fp = rawFp.includes(':')
+        ? rawFp
+        : rawFp.length >= 16
+          ? formatFingerprint(rawFp)
+          : rawFp;
+      const hostParam =
+        url.searchParams.get('ph') ||
+        url.searchParams.get('pair_host') ||
+        url.searchParams.get('host') ||
+        url.origin;
+      const name =
+        url.searchParams.get('pn') ||
+        url.searchParams.get('pair_name') ||
+        url.searchParams.get('name') ||
+        'BIFROST Device';
+      const platform =
+        ((url.searchParams.get('po') ||
+          url.searchParams.get('pair_os') ||
+          url.searchParams.get('os')) as PlatformType) || 'web';
+      const caps = (url.searchParams.get('pair_cap') || url.searchParams.get('cap') || '')
+        .split(',')
+        .filter(Boolean);
+
+      return {
+        deviceId: deviceId.trim().toLowerCase(),
+        deviceName: name,
+        platform,
+        publicKeyFingerprint: fp,
+        localAddress: normalizeLocalHostUrl(hostParam),
+        capabilities: caps.length > 0 ? caps : ['resumable-transfer'],
+      };
     } catch {
       return null;
     }
   }
 
-  if (trimmed.startsWith('bifrost://id/v1?')) {
+  // 3. Legacy bifrost:// URI
+  if (trimmed.startsWith('bifrost://')) {
     try {
-      const query = trimmed.slice('bifrost://id/v1?'.length);
+      const qIdx = trimmed.indexOf('?');
+      const query = qIdx >= 0 ? trimmed.slice(qIdx + 1) : '';
       const params = new URLSearchParams(query);
-      const deviceId = params.get('id');
-      if (!deviceId) return null;
+      const deviceId = params.get('pid') || params.get('id') || '';
+      const fp = params.get('pfp') || params.get('fp') || '';
+      if (!deviceId && !fp) return null;
       return {
-        deviceId,
-        deviceName: params.get('name') || 'BIFROST Device',
-        platform: (params.get('os') as PlatformType) || 'web',
-        publicKeyFingerprint: params.get('fp') || '',
-        localAddress: normalizeLocalHostUrl(params.get('host') || '') || undefined,
+        deviceId: deviceId.toLowerCase(),
+        deviceName: params.get('pn') || params.get('name') || 'BIFROST Device',
+        platform: ((params.get('po') || params.get('os')) as PlatformType) || 'web',
+        publicKeyFingerprint: fp,
+        localAddress: normalizeLocalHostUrl(params.get('ph') || params.get('host') || '') || undefined,
         capabilities: (params.get('cap') || '').split(',').filter(Boolean),
       };
     } catch {
@@ -304,13 +364,13 @@ export function parseQrPayload(raw: string): ParsedQrIdentity | null {
     }
   }
 
-  // Support pasting JSON credentials bundle saved by another device
+  // 4. JSON credentials bundle saved via "Save File"
   if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const json = JSON.parse(trimmed) as Record<string, string>;
-      if (json.deviceId || json.publicKeyFingerprint) {
+      if (json.deviceId || json.publicKeyFingerprint || json.localAddress) {
         return {
-          deviceId: json.deviceId || '',
+          deviceId: (json.deviceId || '').toLowerCase(),
           deviceName: json.deviceName || 'BIFROST Device',
           platform: (json.platform as PlatformType) || 'web',
           publicKeyFingerprint: json.publicKeyFingerprint || '',
@@ -323,13 +383,25 @@ export function parseQrPayload(raw: string): ParsedQrIdentity | null {
     }
   }
 
-  // Also support entering a direct Device ID like bfr_...
+  // 5. Direct Device ID like bfr_2619a2b04049ac40
   if (/^bfr_[a-f0-9]{8,32}$/i.test(trimmed)) {
     return {
-      deviceId: trimmed,
+      deviceId: trimmed.toLowerCase(),
       deviceName: 'Direct BIFROST Peer',
       platform: 'web',
       publicKeyFingerprint: '',
+      capabilities: ['resumable-transfer'],
+    };
+  }
+
+  // 6. Direct Key Fingerprint like 2619:A2B0:4049:AC40:... or 32 hex chars
+  const normalizedHex = normalizeFingerprint(trimmed);
+  if (/^[A-F0-9:]{16,47}$/i.test(trimmed) && normalizedHex.length >= 16) {
+    return {
+      deviceId: '',
+      deviceName: 'Direct BIFROST Peer',
+      platform: 'web',
+      publicKeyFingerprint: formatFingerprint(normalizedHex),
       capabilities: ['resumable-transfer'],
     };
   }

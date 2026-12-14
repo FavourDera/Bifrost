@@ -173,7 +173,7 @@ export const DEFAULT_PERMISSIONS: DevicePermissions = {
   view: true,
   browse: true,
   download: true,
-  upload: false,
+  upload: true,
   delete: false,
   modify: false,
 };

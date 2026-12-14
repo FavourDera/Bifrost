@@ -109,8 +109,8 @@ export function DevicesView({
                 </button>
               </form>
             ) : (
-              <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                <h2 className="text-lg font-semibold text-[var(--text-primary)] truncate">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <h2 className="text-lg font-semibold text-[var(--text-primary)] whitespace-nowrap">
                   {identity.deviceName}
                 </h2>
                 <button

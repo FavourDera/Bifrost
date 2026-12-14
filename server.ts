@@ -8,7 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-interface PeerRegistration {
+interface PublicPeerData {
   deviceId: string;
   deviceName: string;
   platform: 'android' | 'ios' | 'windows' | 'macos' | 'linux' | 'web';
@@ -16,9 +16,22 @@ interface PeerRegistration {
   publicKeyJwk: JsonWebKey | null;
   localAddress: string;
   capabilities: string[];
-  ws: WebSocket;
   connectedAt: number;
+}
+
+interface PeerRegistration extends PublicPeerData {
+  ws: WebSocket;
   lastSeen: number;
+}
+
+interface RecentPeerEntry {
+  peer: PublicPeerData;
+  seenAt: number;
+}
+
+interface QueuedPairInboxItem {
+  payload: Record<string, unknown>;
+  createdAt: number;
 }
 
 interface SessionRecord {
@@ -40,15 +53,28 @@ interface SessionRecord {
 }
 
 const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
+const RECENT_PEER_TTL_MS = 5 * 60 * 1000; // Keep mobile Safari/backgrounded peers reachable for 5m
+const PAIR_QUEUE_TTL_MS = 2 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 30 * 1000;
-const RATE_LIMIT_MAX_ATTEMPTS = 8;
+const RATE_LIMIT_MAX_ATTEMPTS = 16;
 
 const peers = new Map<string, PeerRegistration>();
+const recentPeers = new Map<string, RecentPeerEntry>();
+const pendingPairRequests = new Map<string, QueuedPairInboxItem[]>();
+const pendingPairResponses = new Map<string, QueuedPairInboxItem[]>();
 const sessions = new Map<string, SessionRecord>();
 const pairRateLimit = new Map<string, number[]>();
 
 function normalizeFingerprint(fp: string): string {
   return fp.replace(/[^a-f0-9]/gi, '').toUpperCase();
+}
+
+function normalizeHostComparable(host: string): string {
+  return host
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase();
 }
 
 function getLocalNetworkUrls(port: number): string[] {
@@ -66,7 +92,7 @@ function getLocalNetworkUrls(port: number): string[] {
   return Array.from(new Set(urls));
 }
 
-function serializePublicPeer(peer: PeerRegistration) {
+function serializePublicPeer(peer: PublicPeerData): PublicPeerData {
   return {
     deviceId: peer.deviceId,
     deviceName: peer.deviceName,
@@ -79,8 +105,24 @@ function serializePublicPeer(peer: PeerRegistration) {
   };
 }
 
+function getAllActiveAndRecentPeers(): PublicPeerData[] {
+  const now = Date.now();
+  const merged = new Map<string, PublicPeerData>();
+  for (const [id, entry] of recentPeers.entries()) {
+    if (now - entry.seenAt <= RECENT_PEER_TTL_MS) {
+      merged.set(id, serializePublicPeer(entry.peer));
+    } else {
+      recentPeers.delete(id);
+    }
+  }
+  for (const peer of peers.values()) {
+    merged.set(peer.deviceId, serializePublicPeer(peer));
+  }
+  return Array.from(merged.values());
+}
+
 function broadcastPeerList() {
-  const list = Array.from(peers.values()).map(serializePublicPeer);
+  const list = getAllActiveAndRecentPeers();
   const payload = JSON.stringify({ type: 'peers:list', peers: list });
   for (const peer of peers.values()) {
     if (peer.ws.readyState === WebSocket.OPEN) {
@@ -98,32 +140,64 @@ function sendToPeer(deviceId: string, message: Record<string, unknown>) {
   return true;
 }
 
+function queueForPeer(
+  queueMap: Map<string, QueuedPairInboxItem[]>,
+  targetDeviceId: string,
+  payload: Record<string, unknown>
+) {
+  const now = Date.now();
+  const existing = (queueMap.get(targetDeviceId) || []).filter(
+    (item) => now - item.createdAt <= PAIR_QUEUE_TTL_MS
+  );
+  existing.push({ payload, createdAt: now });
+  queueMap.set(targetDeviceId, existing);
+}
+
+function drainQueuedPayloads(
+  queueMap: Map<string, QueuedPairInboxItem[]>,
+  deviceId: string
+): Record<string, unknown>[] {
+  const now = Date.now();
+  const items = (queueMap.get(deviceId) || []).filter(
+    (item) => now - item.createdAt <= PAIR_QUEUE_TTL_MS
+  );
+  queueMap.delete(deviceId);
+  return items.map((i) => i.payload);
+}
+
 function findTargetPeer(
+  senderDeviceId: string,
   targetDeviceId?: string,
   targetFingerprint?: string,
   targetLocalAddress?: string
-): { peer?: PeerRegistration; mismatchError?: string } {
+): { peer?: PublicPeerData; isLive?: boolean; mismatchError?: string } {
+  const cleanId = (targetDeviceId || '').trim().toLowerCase();
   const normalizedFp = targetFingerprint ? normalizeFingerprint(targetFingerprint) : '';
-  const cleanHost = targetLocalAddress ? targetLocalAddress.trim().replace(/\/+$/, '').toLowerCase() : '';
+  const cleanHost = targetLocalAddress ? normalizeHostComparable(targetLocalAddress) : '';
 
-  let matched: PeerRegistration | undefined;
+  const candidates = getAllActiveAndRecentPeers().filter(
+    (p) => p.deviceId.toLowerCase() !== senderDeviceId.toLowerCase()
+  );
 
-  if (targetDeviceId && peers.has(targetDeviceId)) {
-    matched = peers.get(targetDeviceId);
-  } else if (normalizedFp) {
-    for (const candidate of peers.values()) {
-      if (normalizeFingerprint(candidate.publicKeyFingerprint) === normalizedFp) {
-        matched = candidate;
-        break;
-      }
-    }
-  } else if (cleanHost) {
-    for (const candidate of peers.values()) {
-      if (candidate.localAddress.toLowerCase() === cleanHost) {
-        matched = candidate;
-        break;
-      }
-    }
+  let matched: PublicPeerData | undefined;
+
+  if (cleanId) {
+    matched = candidates.find((c) => c.deviceId.toLowerCase() === cleanId);
+  }
+
+  if (!matched && normalizedFp) {
+    matched = candidates.find((c) => {
+      const candidateFp = normalizeFingerprint(c.publicKeyFingerprint);
+      return (
+        candidateFp === normalizedFp ||
+        (normalizedFp.length >= 16 && candidateFp.startsWith(normalizedFp))
+      );
+    });
+  }
+
+  if (!matched && cleanHost && !cleanId && !normalizedFp) {
+    // Only fall back to matching solely by local address if no specific ID/fingerprint failed
+    matched = candidates.find((c) => normalizeHostComparable(c.localAddress) === cleanHost);
   }
 
   if (!matched) {
@@ -138,7 +212,69 @@ function findTargetPeer(
     return { mismatchError: 'Key fingerprint does not match the target device.' };
   }
 
-  return { peer: matched };
+  const livePeer = peers.get(matched.deviceId);
+  const isLive = Boolean(livePeer && livePeer.ws.readyState === WebSocket.OPEN);
+  return { peer: matched, isLive };
+}
+
+function deliverPairRequest(
+  sender: PublicPeerData,
+  params: {
+    targetDeviceId?: string;
+    targetFingerprint?: string;
+    targetLocalAddress?: string;
+    challengeNonce?: string;
+    signature?: string;
+    requestedPermissions?: SessionRecord['permissions'];
+    transportMode?: SessionRecord['transportMode'];
+  }
+): {
+  ok: boolean;
+  targetDevice?: PublicPeerData;
+  queued?: boolean;
+  reason?: string;
+} {
+  if (!checkRateLimit(sender.deviceId)) {
+    return {
+      ok: false,
+      reason: 'Too many pairing requests. Wait a few seconds and try again.',
+    };
+  }
+
+  const { peer: targetPeer, isLive, mismatchError } = findTargetPeer(
+    sender.deviceId,
+    params.targetDeviceId,
+    params.targetFingerprint,
+    params.targetLocalAddress
+  );
+
+  if (mismatchError) {
+    return { ok: false, reason: mismatchError };
+  }
+
+  if (!targetPeer) {
+    return {
+      ok: false,
+      reason:
+        'Target device was not found on this host. Ensure BIFROST is open on the other device at the same app URL.',
+    };
+  }
+
+  const incomingPayload: Record<string, unknown> = {
+    type: 'pair:incoming',
+    fromDevice: serializePublicPeer(sender),
+    challengeNonce: params.challengeNonce || '',
+    signature: params.signature || '',
+    requestedPermissions: params.requestedPermissions,
+    transportMode: params.transportMode || 'wifi-lan',
+  };
+
+  if (isLive && sendToPeer(targetPeer.deviceId, incomingPayload)) {
+    return { ok: true, targetDevice: targetPeer, queued: false };
+  }
+
+  queueForPeer(pendingPairRequests, targetPeer.deviceId, incomingPayload);
+  return { ok: true, targetDevice: targetPeer, queued: true };
 }
 
 function touchSession(sessionId: string) {
@@ -171,6 +307,7 @@ async function startServer() {
     res.json({
       status: 'ok',
       activePeers: peers.size,
+      recentPeers: recentPeers.size,
       activeSessions: sessions.size,
     });
   });
@@ -194,6 +331,83 @@ async function startServer() {
     });
   });
 
+  // HTTP heartbeat & inbox polling fallback (critical for mobile Safari / backgrounded tabs)
+  app.post('/api/peers/heartbeat', (req, res) => {
+    const body = req.body || {};
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : '';
+    if (!deviceId) {
+      return res.status(400).json({ ok: false, reason: 'deviceId is required' });
+    }
+
+    const peerData: PublicPeerData = {
+      deviceId,
+      deviceName: String(body.deviceName || 'BIFROST Device').slice(0, 64),
+      platform: body.platform || 'web',
+      publicKeyFingerprint: String(body.publicKeyFingerprint || ''),
+      publicKeyJwk: body.publicKeyJwk || null,
+      localAddress:
+        typeof body.localAddress === 'string' && body.localAddress.trim()
+          ? body.localAddress.trim().replace(/\/+$/, '')
+          : `http://localhost:${PORT}`,
+      capabilities: Array.isArray(body.capabilities) ? body.capabilities : ['chunked-ws'],
+      connectedAt: Date.now(),
+    };
+
+    recentPeers.set(deviceId, { peer: peerData, seenAt: Date.now() });
+    const existingWs = peers.get(deviceId);
+    if (existingWs) {
+      existingWs.lastSeen = Date.now();
+    }
+
+    const inbox = [
+      ...drainQueuedPayloads(pendingPairRequests, deviceId),
+      ...drainQueuedPayloads(pendingPairResponses, deviceId),
+    ];
+
+    return res.json({
+      ok: true,
+      peers: getAllActiveAndRecentPeers(),
+      inbox,
+    });
+  });
+
+  // HTTP pair request fallback when WebSocket is reconnecting or across browser tabs
+  app.post('/api/pair/request', (req, res) => {
+    const body = req.body || {};
+    const fromDevice = body.fromDevice;
+    if (!fromDevice?.deviceId) {
+      return res.status(400).json({ ok: false, reason: 'Sender identity is required.' });
+    }
+
+    const sender: PublicPeerData = {
+      deviceId: String(fromDevice.deviceId),
+      deviceName: String(fromDevice.deviceName || 'BIFROST Device').slice(0, 64),
+      platform: fromDevice.platform || 'web',
+      publicKeyFingerprint: String(fromDevice.publicKeyFingerprint || ''),
+      publicKeyJwk: fromDevice.publicKeyJwk || null,
+      localAddress: String(fromDevice.localAddress || `http://localhost:${PORT}`),
+      capabilities: Array.isArray(fromDevice.capabilities) ? fromDevice.capabilities : ['chunked-ws'],
+      connectedAt: Date.now(),
+    };
+
+    recentPeers.set(sender.deviceId, { peer: sender, seenAt: Date.now() });
+
+    const result = deliverPairRequest(sender, {
+      targetDeviceId: body.targetDeviceId,
+      targetFingerprint: body.targetFingerprint,
+      targetLocalAddress: body.targetLocalAddress,
+      challengeNonce: body.challengeNonce,
+      signature: body.signature,
+      requestedPermissions: body.requestedPermissions,
+      transportMode: body.transportMode,
+    });
+
+    if (!result.ok) {
+      return res.status(404).json(result);
+    }
+    return res.json(result);
+  });
+
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -204,6 +418,12 @@ async function startServer() {
       defaultLocalUrls.find((u) => !u.includes('localhost')) ||
       (req.headers.host ? `http://${req.headers.host}` : `http://localhost:${PORT}`);
 
+    const heartbeatTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.ping();
+      }
+    }, 15000);
+
     ws.on('message', (raw) => {
       let msg: Record<string, any>;
       try {
@@ -213,6 +433,20 @@ async function startServer() {
       }
 
       if (!msg || typeof msg.type !== 'string') return;
+
+      if (msg.type === 'ping') {
+        if (registeredDeviceId) {
+          const cur = peers.get(registeredDeviceId);
+          if (cur) {
+            cur.lastSeen = Date.now();
+            recentPeers.set(registeredDeviceId, { peer: serializePublicPeer(cur), seenAt: Date.now() });
+          }
+        }
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'pong', t: Date.now() }));
+        }
+        return;
+      }
 
       switch (msg.type) {
         case 'peer:register': {
@@ -233,7 +467,7 @@ async function startServer() {
               ? localAddress.trim().replace(/\/+$/, '')
               : fallbackLocal;
 
-          peers.set(deviceId, {
+          const reg: PeerRegistration = {
             deviceId,
             deviceName: String(deviceName || 'BIFROST Device').slice(0, 64),
             platform: platform || 'web',
@@ -244,7 +478,9 @@ async function startServer() {
             ws,
             connectedAt: Date.now(),
             lastSeen: Date.now(),
-          });
+          };
+          peers.set(deviceId, reg);
+          recentPeers.set(deviceId, { peer: serializePublicPeer(reg), seenAt: Date.now() });
 
           ws.send(
             JSON.stringify({
@@ -255,22 +491,25 @@ async function startServer() {
               serverTime: Date.now(),
             })
           );
+
+          // Deliver any queued pair requests or responses from when this device briefly disconnected
+          const queuedIncoming = drainQueuedPayloads(pendingPairRequests, deviceId);
+          for (const item of queuedIncoming) {
+            ws.send(JSON.stringify(item));
+          }
+          const queuedResponses = drainQueuedPayloads(pendingPairResponses, deviceId);
+          for (const item of queuedResponses) {
+            ws.send(JSON.stringify(item));
+          }
+
           broadcastPeerList();
           break;
         }
 
         case 'pair:request': {
           if (!registeredDeviceId) return;
-          if (!checkRateLimit(registeredDeviceId)) {
-            ws.send(
-              JSON.stringify({
-                type: 'pair:error',
-                reason: 'Rate limit exceeded. Wait 30 seconds before retrying.',
-              })
-            );
-            return;
-          }
           const {
+            requestId,
             targetDeviceId,
             targetFingerprint,
             targetLocalAddress,
@@ -282,52 +521,36 @@ async function startServer() {
           const sender = peers.get(registeredDeviceId);
           if (!sender) return;
 
-          const { peer: targetPeer, mismatchError } = findTargetPeer(
+          const result = deliverPairRequest(sender, {
             targetDeviceId,
             targetFingerprint,
-            targetLocalAddress
-          );
-
-          if (mismatchError) {
-            ws.send(
-              JSON.stringify({
-                type: 'pair:error',
-                targetDeviceId,
-                reason: mismatchError,
-              })
-            );
-            return;
-          }
-
-          if (!targetPeer || targetPeer.deviceId === registeredDeviceId) {
-            ws.send(
-              JSON.stringify({
-                type: 'pair:error',
-                targetDeviceId,
-                reason: 'Target device is not currently online at this host address.',
-              })
-            );
-            return;
-          }
-
-          const delivered = sendToPeer(targetPeer.deviceId, {
-            type: 'pair:incoming',
-            fromDevice: serializePublicPeer(sender),
+            targetLocalAddress,
             challengeNonce,
             signature,
             requestedPermissions,
-            transportMode: transportMode || 'wifi-lan',
+            transportMode,
           });
 
-          if (!delivered) {
+          if (!result.ok) {
             ws.send(
               JSON.stringify({
                 type: 'pair:error',
-                targetDeviceId: targetPeer.deviceId,
-                reason: 'Target device is not reachable on this signaling bridge.',
+                requestId,
+                targetDeviceId,
+                reason: result.reason,
               })
             );
+            return;
           }
+
+          ws.send(
+            JSON.stringify({
+              type: 'pair:sent',
+              requestId,
+              targetDevice: result.targetDevice ? serializePublicPeer(result.targetDevice) : null,
+              queued: Boolean(result.queued),
+            })
+          );
           break;
         }
 
@@ -350,7 +573,7 @@ async function startServer() {
               view: true,
               browse: true,
               download: true,
-              upload: false,
+              upload: true,
               delete: false,
               modify: false,
             },
@@ -361,8 +584,8 @@ async function startServer() {
           };
           sessions.set(sessionId, session);
 
-          const responder = peers.get(registeredDeviceId);
-          sendToPeer(targetDeviceId, {
+          const responder = peers.get(registeredDeviceId) || recentPeers.get(registeredDeviceId)?.peer;
+          const approvedPayload: Record<string, unknown> = {
             type: 'pair:approved',
             sessionId,
             peerDevice: responder ? serializePublicPeer(responder) : null,
@@ -371,17 +594,24 @@ async function startServer() {
             grantedPermissions: session.permissions,
             transportMode: session.transportMode,
             expiresInMs: INACTIVITY_TIMEOUT_MS,
-          });
+          };
+
+          if (!sendToPeer(targetDeviceId, approvedPayload)) {
+            queueForPeer(pendingPairResponses, targetDeviceId, approvedPayload);
+          }
           break;
         }
 
         case 'pair:reject': {
           if (!registeredDeviceId) return;
-          sendToPeer(msg.targetDeviceId, {
+          const rejectPayload: Record<string, unknown> = {
             type: 'pair:rejected',
             fromDeviceId: registeredDeviceId,
             reason: msg.reason || 'Connection declined by receiving device.',
-          });
+          };
+          if (!sendToPeer(msg.targetDeviceId, rejectPayload)) {
+            queueForPeer(pendingPairResponses, msg.targetDeviceId, rejectPayload);
+          }
           break;
         }
 
@@ -477,9 +707,14 @@ async function startServer() {
     });
 
     ws.on('close', () => {
+      clearInterval(heartbeatTimer);
       if (registeredDeviceId) {
         const current = peers.get(registeredDeviceId);
         if (current && current.ws === ws) {
+          recentPeers.set(registeredDeviceId, {
+            peer: serializePublicPeer(current),
+            seenAt: Date.now(),
+          });
           peers.delete(registeredDeviceId);
           broadcastPeerList();
         }

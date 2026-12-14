@@ -31,12 +31,15 @@ export function QrScannerModal({
   const [hostInput, setHostInput] = useState('');
   const [deviceIdInput, setDeviceIdInput] = useState('');
   const [fingerprintInput, setFingerprintInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const scanLockedRef = useRef(false);
 
   const stopCamera = () => {
     if (streamRef.current) {
@@ -48,6 +51,8 @@ export function QrScannerModal({
 
   const startCamera = async () => {
     setError(null);
+    setStatusMessage(null);
+    scanLockedRef.current = false;
     if (!navigator.mediaDevices?.getUserMedia) {
       setError('Camera unavailable here. Upload a QR image, enter credentials, or pick a peer below.');
       return;
@@ -92,20 +97,27 @@ export function QrScannerModal({
       if (cancelled) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
+      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && !scanLockedRef.current) {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
           const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-          const code = jsQR(img.data, img.width, img.height);
+          const code = jsQR(img.data, img.width, img.height, {
+            inversionAttempts: 'attemptBoth',
+          });
           if (code?.data) {
+            scanLockedRef.current = true;
+            setSending(true);
+            setError(null);
             onPairFromQr(code.data).then((res) => {
+              setSending(false);
               if (res.ok) {
                 stopCamera();
-                onClose(true);
+                setStatusMessage('Pair request sent! Tap Approve on the other device.');
               } else {
+                scanLockedRef.current = false;
                 setError(res.error || 'Unrecognized BIFROST QR code.');
               }
             });
@@ -121,26 +133,37 @@ export function QrScannerModal({
       cancelled = true;
       cancelAnimationFrame(animId);
     };
-  }, [cameraActive, onClose, onPairFromQr]);
+  }, [cameraActive, onPairFromQr]);
 
   const handleQrImageUpload = async (file: File) => {
     setError(null);
+    setStatusMessage(null);
     const img = new Image();
     const url = URL.createObjectURL(file);
     img.onload = async () => {
+      const maxDim = 900;
+      const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
       const canvas = document.createElement('canvas');
-      canvas.width = img.width;
-      canvas.height = img.height;
+      canvas.width = w;
+      canvas.height = h;
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.drawImage(img, 0, 0);
-        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const decoded = jsQR(imageData.data, imageData.width, imageData.height);
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, w, h);
+        ctx.drawImage(img, 0, 0, w, h);
+        const imageData = ctx.getImageData(0, 0, w, h);
+        const decoded = jsQR(imageData.data, imageData.width, imageData.height, {
+          inversionAttempts: 'attemptBoth',
+        });
         if (decoded?.data) {
+          setSending(true);
           const res = await onPairFromQr(decoded.data);
+          setSending(false);
           if (res.ok) {
             stopCamera();
-            onClose(true);
+            setStatusMessage('Pair request sent! Tap Approve on the other device.');
           } else {
             setError(res.error || 'Unrecognized QR identity.');
           }
@@ -156,10 +179,13 @@ export function QrScannerModal({
   const handleManualSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMessage(null);
+    setSending(true);
     const res = await onPairFromQr(manualUri);
+    setSending(false);
     if (res.ok) {
       stopCamera();
-      onClose(true);
+      setStatusMessage('Pair request sent! Tap Approve on the other device.');
     } else {
       setError(res.error || 'Invalid BIFROST QR link or code.');
     }
@@ -168,14 +194,17 @@ export function QrScannerModal({
   const handleCredentialsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setStatusMessage(null);
+    setSending(true);
     const res = await onPairWithCredentials({
       localAddress: hostInput,
       deviceId: deviceIdInput,
       publicKeyFingerprint: fingerprintInput,
     });
+    setSending(false);
     if (res.ok) {
       stopCamera();
-      onClose(true);
+      setStatusMessage('Pair request sent! Tap Approve on the other device.');
     } else {
       setError(res.error || 'Unable to reach device with those credentials.');
     }
@@ -318,14 +347,15 @@ export function QrScannerModal({
                 type="text"
                 value={manualUri}
                 onChange={(e) => setManualUri(e.target.value)}
-                placeholder="Paste unique QR link or JSON bundle..."
-                className="flex-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-4 py-2 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                placeholder="Paste unique code, Device ID, Fingerprint, or copied text..."
+                className="flex-1 min-w-0 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-4 py-2 text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
               />
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-full transition-colors shrink-0"
+                disabled={sending}
+                className="px-4 py-2 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-full transition-colors shrink-0"
               >
-                Pair
+                {sending ? 'Sending...' : 'Pair'}
               </button>
             </form>
           </>
@@ -372,14 +402,16 @@ export function QrScannerModal({
 
             <button
               type="submit"
-              className="w-full py-2.5 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] rounded-full transition-colors"
+              disabled={sending}
+              className="w-full py-2.5 text-xs font-semibold text-[var(--accent-fg)] bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-60 rounded-full transition-colors"
             >
-              Send Pair Request
+              {sending ? 'Sending...' : 'Send Pair Request'}
             </button>
           </form>
         )}
 
         {error && <p className="text-xs text-red-500">{error}</p>}
+        {statusMessage && <p className="text-xs text-[var(--accent-text)] font-medium">{statusMessage}</p>}
 
         {quickPeers.length > 0 && (
           <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">

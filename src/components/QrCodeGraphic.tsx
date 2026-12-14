@@ -17,12 +17,12 @@ export function QrCodeGraphic({ value, size = 200, className = '' }: QrCodeGraph
       value,
       {
         width: size,
-        margin: 2,
+        margin: 3,
         color: {
           dark: '#09090B',
           light: '#FFFFFF',
         },
-        errorCorrectionLevel: 'M',
+        errorCorrectionLevel: 'L',
       },
       () => {
         // Rendered cleanly
@@ -32,13 +32,14 @@ export function QrCodeGraphic({ value, size = 200, className = '' }: QrCodeGraph
 
   return (
     <div
-      className={`inline-flex items-center justify-center rounded-2xl bg-white p-3 border border-[var(--border-subtle)] shadow-sm ${className}`}
+      className={`inline-flex items-center justify-center rounded-2xl bg-white p-2.5 border border-[var(--border-subtle)] shadow-sm ${className}`}
     >
       <canvas
         ref={canvasRef}
         width={size}
         height={size}
         aria-label="Permanent BIFROST device QR identity"
+        style={{ imageRendering: 'pixelated' }}
         className="block rounded-md"
       />
     </div>

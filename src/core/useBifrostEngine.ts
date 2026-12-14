@@ -241,6 +241,9 @@ export function useBifrostEngine() {
   const activeSocketModeRef = useRef<'primary' | 'bridge'>('primary');
   const localHostAddressRef = useRef<string>(localHostAddress);
   localHostAddressRef.current = localHostAddress;
+  const pendingPairAckResolvers = useRef<
+    Map<string, (res: { ok: boolean; error?: string; targetName?: string }) => void>
+  >(new Map());
 
   // Persist transfers, paired devices, settings
   useEffect(() => {
@@ -713,7 +716,7 @@ export function useBifrostEngine() {
               sessionId: msg.sessionId,
               peer,
               transportMode: msg.transportMode || 'wifi-lan',
-              permissions: DEFAULT_PERMISSIONS,
+              permissions: { ...DEFAULT_PERMISSIONS, upload: true },
               peerGrantedToUs: perms,
               ephemeralSessionKey: randomHex(16),
               challengeVerified: true,
@@ -741,10 +744,41 @@ export function useBifrostEngine() {
             break;
           }
 
-          case 'pair:rejected':
-          case 'pair:error': {
+          case 'pair:sent': {
+            if (msg.targetDevice) {
+              setPendingOutboundPeer(msg.targetDevice as PublicPeer);
+            }
+            const reqId = msg.requestId as string | undefined;
+            if (reqId && pendingPairAckResolvers.current.has(reqId)) {
+              const resolver = pendingPairAckResolvers.current.get(reqId);
+              pendingPairAckResolvers.current.delete(reqId);
+              resolver?.({
+                ok: true,
+                targetName: msg.targetDevice?.deviceName,
+              });
+            }
+            setSessionNotice(
+              `Pair request sent to ${msg.targetDevice?.deviceName || 'target device'}. Tap Approve on that device to connect.`
+            );
+            break;
+          }
+
+          case 'pair:rejected': {
             setPendingOutboundPeer(null);
             setSessionNotice(msg.reason || 'Connection request was declined.');
+            break;
+          }
+
+          case 'pair:error': {
+            setPendingOutboundPeer(null);
+            const reason = msg.reason || 'Connection request failed.';
+            setSessionNotice(reason);
+            const reqId = msg.requestId as string | undefined;
+            if (reqId && pendingPairAckResolvers.current.has(reqId)) {
+              const resolver = pendingPairAckResolvers.current.get(reqId);
+              pendingPairAckResolvers.current.delete(reqId);
+              resolver?.({ ok: false, error: reason });
+            }
             break;
           }
 
@@ -778,19 +812,23 @@ export function useBifrostEngine() {
             if (!sess) return;
             const safeName = sanitizeFileName(msg.fileName);
             const folder = mapFileToNativeDestination(safeName, msg.mimeType);
-            const writePermitted =
-              sess.permissions.upload && settingsRef.current.folderPermissions[folder]?.write;
+            const folderWriteAllowed = Boolean(settingsRef.current.folderPermissions[folder]?.write);
+            const sessionUploadAllowed = Boolean(sess.permissions.upload);
+            const writePermitted = folderWriteAllowed && sessionUploadAllowed;
 
             const activeSock = source === 'bridge' ? bridgeWsRef.current : wsRef.current;
 
             if (!writePermitted) {
+              const reason = !folderWriteAllowed
+                ? `Write permission to ${folder} is disabled by recipient.`
+                : 'Upload permission is disabled by recipient for this session.';
               activeSock?.send(
                 JSON.stringify({
                   type: 'transfer:cancel',
                   targetDeviceId: msg.fromDeviceId,
                   sessionId: msg.sessionId,
                   transferId: msg.transferId,
-                  reason: `Write permission to ${folder} is disabled by recipient.`,
+                  reason,
                 })
               );
               return;
@@ -986,7 +1024,48 @@ export function useBifrostEngine() {
       void handleMessage(rawData, source);
     };
 
+    const pollHeartbeat = async () => {
+      try {
+        const res = await fetch('/api/peers/heartbeat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: identity.deviceId,
+            deviceName: identity.deviceName,
+            platform: identity.platform,
+            publicKeyFingerprint: identity.publicKeyFingerprint,
+            publicKeyJwk: identity.publicKeyJwk,
+            localAddress: localHostAddressRef.current,
+            capabilities: identity.capabilities,
+          }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          peers?: PublicPeer[];
+          inbox?: Record<string, unknown>[];
+        };
+        if (Array.isArray(data.peers)) {
+          setDiscoveredPeers(data.peers.filter((p) => p.deviceId !== identity.deviceId));
+        }
+        if (Array.isArray(data.inbox) && data.inbox.length > 0) {
+          for (const item of data.inbox) {
+            handleWsMessageRef.current?.(JSON.stringify(item), 'primary');
+          }
+        }
+      } catch {
+        // ignore transient network glitches
+      }
+    };
+
     const connect = () => {
+      if (closedByCleanup) return;
+      if (
+        wsRef.current &&
+        (wsRef.current.readyState === WebSocket.OPEN ||
+          wsRef.current.readyState === WebSocket.CONNECTING)
+      ) {
+        return;
+      }
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -1013,15 +1092,43 @@ export function useBifrostEngine() {
       ws.onclose = () => {
         setWsConnected(false);
         if (!closedByCleanup) {
-          reconnectTimer = window.setTimeout(connect, 2500);
+          reconnectTimer = window.setTimeout(connect, 2000);
         }
       };
     };
 
     connect();
+    void pollHeartbeat();
+
+    const wsPingInterval = window.setInterval(() => {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(JSON.stringify({ type: 'ping' }));
+      }
+    }, 15000);
+
+    const httpPollInterval = window.setInterval(() => {
+      void pollHeartbeat();
+    }, 3500);
+
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+          connect();
+        }
+        void pollHeartbeat();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
     return () => {
       closedByCleanup = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      clearInterval(wsPingInterval);
+      clearInterval(httpPollInterval);
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
       wsRef.current?.close();
       bridgeWsRef.current?.close();
     };
@@ -1081,6 +1188,7 @@ export function useBifrostEngine() {
           platform: updated.platform,
           publicKeyFingerprint: updated.publicKeyFingerprint,
           publicKeyJwk: updated.publicKeyJwk,
+          localAddress: localHostAddressRef.current,
           capabilities: updated.capabilities,
         });
       }
@@ -1197,11 +1305,19 @@ export function useBifrostEngine() {
         return { ok: true };
       }
 
+      const stripProto = (u: string) =>
+        normalizeLocalHostUrl(u).replace(/^https?:\/\//i, '').toLowerCase();
+
       const sameHostSet = new Set(
-        [window.location.origin, ...localAddresses].map((u) => normalizeLocalHostUrl(u).toLowerCase())
+        [window.location.origin, ...localAddresses].map(stripProto).filter(Boolean)
       );
       const isRemoteHost =
-        Boolean(targetLocalAddress) && !sameHostSet.has(targetLocalAddress.toLowerCase());
+        Boolean(targetLocalAddress) && !sameHostSet.has(stripProto(targetLocalAddress));
+
+      const transportMode = chooseTransportMode();
+      const challengeNonce = randomHex(16);
+      const signature = await signChallenge(identity.privateKeyJwk, challengeNonce);
+      const requestId = `req_${randomHex(6)}`;
 
       if (isRemoteHost) {
         const wsTargetUrl = toWebSocketUrl(targetLocalAddress);
@@ -1209,12 +1325,16 @@ export function useBifrostEngine() {
           return { ok: false, error: 'Invalid local host address.' };
         }
 
-        const transportMode = chooseTransportMode();
-        const challengeNonce = randomHex(16);
-        const signature = await signChallenge(identity.privateKeyJwk, challengeNonce);
-
         return await new Promise((resolve) => {
           let settled = false;
+          const finish = (res: { ok: boolean; error?: string }) => {
+            if (!settled) {
+              settled = true;
+              pendingPairAckResolvers.current.delete(requestId);
+              resolve(res);
+            }
+          };
+
           try {
             if (bridgeWsRef.current) {
               bridgeWsRef.current.close();
@@ -1224,14 +1344,16 @@ export function useBifrostEngine() {
             bridgeWsRef.current = bridgeWs;
 
             const timer = window.setTimeout(() => {
-              if (!settled) {
-                settled = true;
-                resolve({
-                  ok: false,
-                  error: `Could not reach ${targetLocalAddress}. Verify both devices are on the same local network.`,
-                });
-              }
-            }, 6000);
+              finish({
+                ok: false,
+                error: `Could not reach ${targetLocalAddress}. Make sure both devices are open on the same app URL or local network host.`,
+              });
+            }, 6500);
+
+            pendingPairAckResolvers.current.set(requestId, (ack) => {
+              clearTimeout(timer);
+              finish(ack);
+            });
 
             bridgeWs.onopen = () => {
               activeSocketModeRef.current = 'bridge';
@@ -1251,6 +1373,7 @@ export function useBifrostEngine() {
               bridgeWs.send(
                 JSON.stringify({
                   type: 'pair:request',
+                  requestId,
                   targetDeviceId,
                   targetFingerprint,
                   targetLocalAddress,
@@ -1269,12 +1392,6 @@ export function useBifrostEngine() {
                 localAddress: targetLocalAddress,
                 capabilities: creds.capabilities || ['resumable-transfer'],
               });
-
-              if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                resolve({ ok: true });
-              }
             };
 
             bridgeWs.onmessage = (event) => {
@@ -1282,15 +1399,12 @@ export function useBifrostEngine() {
             };
 
             bridgeWs.onerror = () => {
-              if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                activeSocketModeRef.current = 'primary';
-                resolve({
-                  ok: false,
-                  error: `Unable to connect to ${targetLocalAddress}.`,
-                });
-              }
+              clearTimeout(timer);
+              activeSocketModeRef.current = 'primary';
+              finish({
+                ok: false,
+                error: `Could not reach ${targetLocalAddress}. Open BIFROST on both devices using the same URL (e.g. Shared App URL) or same LAN host.`,
+              });
             };
 
             bridgeWs.onclose = () => {
@@ -1299,23 +1413,16 @@ export function useBifrostEngine() {
               }
             };
           } catch {
-            if (!settled) {
-              settled = true;
-              resolve({ ok: false, error: `Invalid local host URL: ${targetLocalAddress}` });
-            }
+            finish({ ok: false, error: `Invalid local host URL: ${targetLocalAddress}` });
           }
         });
       }
 
-      // Connect through the current local signaling server (supports ID, fingerprint, or host matching)
+      // Connect through the current signaling host (supports WS with verified ACK + HTTP fallback)
       setSessionNotice(null);
-      const transportMode = chooseTransportMode();
-      const challengeNonce = randomHex(16);
-      const signature = await signChallenge(identity.privateKeyJwk, challengeNonce);
-
       const discoveredMatch = discoveredPeers.find(
         (p) =>
-          (targetDeviceId && p.deviceId === targetDeviceId) ||
+          (targetDeviceId && p.deviceId.toLowerCase() === targetDeviceId.toLowerCase()) ||
           (normalizedFp && normalizeFingerprint(p.publicKeyFingerprint) === normalizedFp)
       );
 
@@ -1331,20 +1438,94 @@ export function useBifrostEngine() {
       );
 
       activeSocketModeRef.current = 'primary';
-      sendWs({
-        type: 'pair:request',
-        targetDeviceId,
-        targetFingerprint,
-        targetLocalAddress,
-        challengeNonce,
-        signature,
-        requestedPermissions: { ...DEFAULT_PERMISSIONS, upload: true },
-        transportMode,
-      });
 
-      return { ok: true };
+      const sendViaHttp = async (): Promise<{ ok: boolean; error?: string }> => {
+        try {
+          const res = await fetch('/api/pair/request', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fromDevice: {
+                deviceId: identity.deviceId,
+                deviceName: identity.deviceName,
+                platform: identity.platform,
+                publicKeyFingerprint: identity.publicKeyFingerprint,
+                publicKeyJwk: identity.publicKeyJwk,
+                localAddress: localHostAddressRef.current,
+                capabilities: identity.capabilities,
+              },
+              targetDeviceId,
+              targetFingerprint,
+              targetLocalAddress,
+              challengeNonce,
+              signature,
+              requestedPermissions: { ...DEFAULT_PERMISSIONS, upload: true },
+              transportMode,
+            }),
+          });
+          const data = (await res.json()) as {
+            ok?: boolean;
+            targetDevice?: PublicPeer;
+            reason?: string;
+          };
+          if (!res.ok || !data.ok) {
+            const reason = data.reason || 'Target device is not reachable right now.';
+            setPendingOutboundPeer(null);
+            setSessionNotice(reason);
+            return { ok: false, error: reason };
+          }
+          if (data.targetDevice) {
+            setPendingOutboundPeer(data.targetDevice);
+          }
+          setSessionNotice(
+            `Pair request sent to ${data.targetDevice?.deviceName || 'target device'}. Tap Approve on that device to connect.`
+          );
+          return { ok: true };
+        } catch {
+          const msg = 'Unable to reach BIFROST signaling server.';
+          setPendingOutboundPeer(null);
+          return { ok: false, error: msg };
+        }
+      };
+
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        return await new Promise((resolve) => {
+          let settled = false;
+          const timer = window.setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              pendingPairAckResolvers.current.delete(requestId);
+              void sendViaHttp().then(resolve);
+            }
+          }, 3500);
+
+          pendingPairAckResolvers.current.set(requestId, (ack) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(ack);
+            }
+          });
+
+          wsRef.current?.send(
+            JSON.stringify({
+              type: 'pair:request',
+              requestId,
+              targetDeviceId,
+              targetFingerprint,
+              targetLocalAddress,
+              challengeNonce,
+              signature,
+              requestedPermissions: { ...DEFAULT_PERMISSIONS, upload: true },
+              transportMode,
+            })
+          );
+        });
+      }
+
+      return await sendViaHttp();
     },
-    [chooseTransportMode, discoveredPeers, identity, initiatePair, localAddresses, sendWs]
+    [chooseTransportMode, discoveredPeers, identity, initiatePair, localAddresses]
   );
 
   const pairFromQrString = useCallback(
@@ -1389,7 +1570,7 @@ export function useBifrostEngine() {
         peer: incomingPair.fromDevice,
         transportMode: incomingPair.transportMode,
         permissions: grantedPermissions,
-        peerGrantedToUs: DEFAULT_PERMISSIONS,
+        peerGrantedToUs: { ...DEFAULT_PERMISSIONS, upload: true },
         ephemeralSessionKey: randomHex(16),
         challengeVerified: true,
         connectedAt: Date.now(),
