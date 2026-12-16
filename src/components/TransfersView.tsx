@@ -12,11 +12,13 @@ import {
   X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { formatBytes, formatDuration } from '../core/storage';
-import type { ConflictAction, TransferTask } from '../core/types';
+import { formatBytes, formatDuration, resolveLocalFileForTransfer } from '../core/storage';
+import type { ConflictAction, FileEntry, TransferTask } from '../core/types';
 
 interface TransfersViewProps {
   transfers: TransferTask[];
+  localFiles?: FileEntry[];
+  onPlayFile?: (file: FileEntry, task: TransferTask) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
@@ -52,6 +54,8 @@ function statusLabel(status: TransferTask['status']): string {
 
 export function TransfersView({
   transfers,
+  localFiles = [],
+  onPlayFile,
   onPause,
   onResume,
   onCancel,
@@ -177,9 +181,35 @@ export function TransfersView({
             const isCompleted = task.status === 'completed';
             const isInterrupted = task.status === 'interrupted' || task.status === 'paused';
             const isConflict = task.status === 'awaiting-conflict';
+            const playableFile = resolveLocalFileForTransfer(task, localFiles);
+            const canPlay = Boolean(playableFile && onPlayFile);
 
             return (
-              <div key={task.id} className="p-5 space-y-3">
+              <div
+                key={task.id}
+                role={canPlay ? 'button' : undefined}
+                tabIndex={canPlay ? 0 : undefined}
+                onClick={
+                  canPlay
+                    ? () => onPlayFile!(playableFile!, task)
+                    : undefined
+                }
+                onKeyDown={
+                  canPlay
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onPlayFile!(playableFile!, task);
+                        }
+                      }
+                    : undefined
+                }
+                className={`p-5 space-y-3 transition-colors ${
+                  canPlay
+                    ? 'cursor-pointer hover:bg-[var(--bg-subtle)]/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]'
+                    : ''
+                }`}
+              >
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <div className="flex items-center gap-3.5 min-w-0">
                     <div
@@ -206,7 +236,10 @@ export function TransfersView({
                       </p>
                       <p className="mt-0.5 text-xs text-[var(--text-secondary)] font-mono tabular-nums">
                         {statusLabel(task.status)} · {formatBytes(task.bytesTransferred)} /{' '}
-                        {formatBytes(task.fileSize)} · {task.destinationFolder}
+                        {formatBytes(task.fileSize)} · {task.destinationFolder} ·{' '}
+                        {task.direction === 'receive'
+                          ? `From ${task.peerDeviceName}`
+                          : `To ${task.peerDeviceName}`}
                         {task.status === 'transferring' && task.speedBps > 0
                           ? ` · ${formatBytes(task.speedBps)}/s · ${formatDuration(task.etaSeconds)}`
                           : ''}
@@ -214,7 +247,22 @@ export function TransfersView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div
+                    className="flex items-center gap-2 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {canPlay && (
+                      <button
+                        type="button"
+                        onClick={() => onPlayFile!(playableFile!, task)}
+                        aria-label={`Play ${task.fileName}`}
+                        title="Play / Open"
+                        className="w-8 h-8 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[var(--accent-text)] hover:bg-[var(--bg-subtle)] flex items-center justify-center transition-colors"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      </button>
+                    )}
+
                     {task.status === 'transferring' && (
                       <button
                         type="button"
@@ -289,7 +337,10 @@ export function TransfersView({
                     <span className="text-xs text-[var(--text-primary)]">
                       Duplicate file in {task.destinationFolder}.
                     </span>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div
+                      className="flex items-center gap-2 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
                         onClick={() => onResolveConflict(task.id, 'replace')}

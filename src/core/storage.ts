@@ -1,4 +1,4 @@
-import type { NativeDestinationFolder } from './types';
+import type { FileEntry, NativeDestinationFolder, TransferTask } from './types';
 
 const DB_NAME = 'bifrost_local_engine_v1';
 const DB_VERSION = 1;
@@ -231,3 +231,41 @@ export function formatDuration(seconds: number): string {
   const s = Math.ceil(seconds % 60);
   return `${m}m ${s.toString().padStart(2, '0')}s`;
 }
+
+/**
+ * Resolve a sent or completed-received TransferTask back to its native local FileEntry for playback/viewing.
+ */
+export function resolveLocalFileForTransfer(
+  task: TransferTask,
+  localFiles: FileEntry[]
+): FileEntry | null {
+  // Inbound files are only present natively on this device once finalized/completed
+  if (task.direction === 'receive') {
+    if (task.status !== 'completed') return null;
+    if (task.localFileId) {
+      const byLocalId = localFiles.find((f) => f.id === task.localFileId);
+      if (byLocalId) return byLocalId;
+    }
+    const byRxId = localFiles.find((f) => f.id === `rx_${task.id}`);
+    if (byRxId) return byRxId;
+    return (
+      localFiles.find(
+        (f) => f.folder === task.destinationFolder && f.name === task.fileName
+      ) || null
+    );
+  }
+
+  // Outbound ('send') files were already on this device
+  if (task.localFileId) {
+    const byLocalId = localFiles.find((f) => f.id === task.localFileId);
+    if (byLocalId) return byLocalId;
+  }
+  const byFileId = localFiles.find((f) => f.id === task.fileId);
+  if (byFileId) return byFileId;
+  return (
+    localFiles.find(
+      (f) => f.folder === task.destinationFolder && f.name === task.fileName
+    ) || null
+  );
+}
+

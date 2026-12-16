@@ -10,6 +10,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ApprovalModal } from './components/ApprovalModal';
 import { DevicesView } from './components/DevicesView';
+import { FilePlayerModal } from './components/FilePlayerModal';
 import { OnboardingScreen } from './components/OnboardingScreen';
 import { QrIdentityModal } from './components/QrIdentityModal';
 import { QrScannerModal } from './components/QrScannerModal';
@@ -17,7 +18,13 @@ import { SendView } from './components/SendView';
 import { TransfersDrawer } from './components/TransfersDrawer';
 import { UserView, type AccountSubPage } from './components/UserView';
 import { useBifrostEngine } from './core/useBifrostEngine';
-import type { ColorPalette, DevicePermissions, FileEntry, ThemeMode } from './core/types';
+import type {
+  ColorPalette,
+  DevicePermissions,
+  FileEntry,
+  ThemeMode,
+  TransferTask,
+} from './core/types';
 
 type NavTab = 'user' | 'send' | 'devices';
 
@@ -29,6 +36,10 @@ export default function App() {
   const [showScannerModal, setShowScannerModal] = useState(false);
   const [selectedFileIds, setSelectedFileIds] = useState<Set<string>>(new Set());
   const [pendingSendFiles, setPendingSendFiles] = useState<FileEntry[]>([]);
+  const [playingTransferItem, setPlayingTransferItem] = useState<{
+    file: FileEntry;
+    task: TransferTask;
+  } | null>(null);
   const handledUrlPairRef = useRef(false);
 
   const engine = useBifrostEngine();
@@ -316,6 +327,7 @@ export default function App() {
         {activeTab === 'send' && (
           <SendView
             localFiles={engine.localFiles}
+            transferHistory={engine.transferHistory}
             selectedIds={selectedFileIds}
             isConnected={isConnected}
             onToggleSelect={handleToggleSelectFile}
@@ -324,6 +336,7 @@ export default function App() {
             onSendFiles={handleSendFiles}
             onRequireConnection={handleRequireConnection}
             onDeleteLocalFile={engine.deleteLocalFile}
+            onClearHistory={engine.clearTransferHistory}
           />
         )}
 
@@ -472,6 +485,8 @@ export default function App() {
         {showTransfersDrawer && (
           <TransfersDrawer
             transfers={engine.transfers}
+            localFiles={engine.localFiles}
+            onPlayFile={(file, task) => setPlayingTransferItem({ file, task })}
             onPause={engine.pauseTransfer}
             onResume={engine.resumeTransfer}
             onCancel={engine.cancelTransfer}
@@ -485,6 +500,24 @@ export default function App() {
           />
         )}
       </AnimatePresence>
+
+      {/* Full-Screen Player for Tapped Transfer Items */}
+      {playingTransferItem && (
+        <FilePlayerModal
+          file={playingTransferItem.file}
+          subtitleExtra={
+            playingTransferItem.task.direction === 'receive'
+              ? `Received from ${playingTransferItem.task.peerDeviceName}`
+              : `Sent to ${playingTransferItem.task.peerDeviceName}`
+          }
+          onSend={() => {
+            const target = playingTransferItem.file;
+            setPlayingTransferItem(null);
+            void handleSendFiles([target]);
+          }}
+          onClose={() => setPlayingTransferItem(null)}
+        />
+      )}
 
       {/* Explicit Connection Approval Modal */}
       {engine.incomingPair && (

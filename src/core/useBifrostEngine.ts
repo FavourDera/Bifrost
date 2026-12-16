@@ -48,6 +48,7 @@ import {
 
 const PAIRED_DEVICES_KEY = 'bifrost_paired_devices_v1';
 const TRANSFERS_STORAGE_KEY = 'bifrost_transfers_v1';
+const HISTORY_STORAGE_KEY = 'bifrost_transfer_history_v1';
 const SETTINGS_STORAGE_KEY = 'bifrost_settings_v1';
 const USER_PROFILE_KEY = 'bifrost_user_profile_v1';
 
@@ -192,6 +193,19 @@ export function useBifrostEngine() {
     }
   });
 
+  const [transferHistory, setTransferHistory] = useState<TransferTask[]>(() => {
+    try {
+      const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+      if (raw) {
+        return JSON.parse(raw) as TransferTask[];
+      }
+      // Seed from any already-completed transfers
+      return transfers.filter((t) => t.status === 'completed');
+    } catch {
+      return [];
+    }
+  });
+
   const [pairedDevices, setPairedDevices] = useState<PairedDeviceRecord[]>(() => {
     try {
       const raw = localStorage.getItem(PAIRED_DEVICES_KEY);
@@ -245,10 +259,35 @@ export function useBifrostEngine() {
     Map<string, (res: { ok: boolean; error?: string; targetName?: string }) => void>
   >(new Map());
 
-  // Persist transfers, paired devices, settings
+  // Persist transfers, history, paired devices, settings
   useEffect(() => {
     localStorage.setItem(TRANSFERS_STORAGE_KEY, JSON.stringify(transfers));
+    // Automatically sync completed transfers into persistent Transfer History
+    const completed = transfers.filter((t) => t.status === 'completed');
+    if (completed.length > 0) {
+      setTransferHistory((prev) => {
+        const map = new Map(prev.map((item) => [item.id, item]));
+        let changed = false;
+        for (const item of completed) {
+          const existing = map.get(item.id);
+          if (
+            !existing ||
+            existing.updatedAt !== item.updatedAt ||
+            existing.localFileId !== item.localFileId
+          ) {
+            map.set(item.id, item);
+            changed = true;
+          }
+        }
+        if (!changed) return prev;
+        return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+      });
+    }
   }, [transfers]);
+
+  useEffect(() => {
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(transferHistory));
+  }, [transferHistory]);
 
   useEffect(() => {
     localStorage.setItem(PAIRED_DEVICES_KEY, JSON.stringify(pairedDevices));
@@ -631,6 +670,7 @@ export function useBifrostEngine() {
             t.id === taskId
               ? {
                   ...t,
+                  localFileId: `rx_${taskId}`,
                   fileName: finalName,
                   destinationFolder: folder,
                   status: 'completed',
@@ -1741,6 +1781,7 @@ export function useBifrostEngine() {
         id: transferId,
         direction: 'send',
         fileId: file.id,
+        localFileId: file.id,
         fileName: file.name,
         fileSize: file.size,
         mimeType: file.mimeType,
@@ -1969,6 +2010,10 @@ export function useBifrostEngine() {
     );
   }, []);
 
+  const clearTransferHistory = useCallback(() => {
+    setTransferHistory([]);
+  }, []);
+
   const downloadLocalFileToDisk = useCallback(async (file: FileEntry) => {
     if (!file.blobKey) return;
     const { getFileBlob } = await import('./storage');
@@ -2025,6 +2070,7 @@ export function useBifrostEngine() {
     sessionNotice,
     setSessionNotice,
     transfers,
+    transferHistory,
     pairedDevices,
     settings,
     setSettings,
@@ -2048,6 +2094,7 @@ export function useBifrostEngine() {
     resumeTransfer,
     cancelTransfer,
     clearCompletedTransfers,
+    clearTransferHistory,
     downloadLocalFileToDisk,
     recordSessionActivity,
   };

@@ -1,11 +1,13 @@
 import { ChevronDown, X } from 'lucide-react';
 import { motion, useDragControls, useMotionValue, useTransform } from 'motion/react';
 import { useEffect, useRef } from 'react';
-import type { ConflictAction, TransferTask } from '../core/types';
+import type { ConflictAction, FileEntry, TransferTask } from '../core/types';
 import { TransfersView } from './TransfersView';
 
 interface TransfersDrawerProps {
   transfers: TransferTask[];
+  localFiles: FileEntry[];
+  onPlayFile: (file: FileEntry, task: TransferTask) => void;
   onPause: (id: string) => void;
   onResume: (id: string) => void;
   onCancel: (id: string) => void;
@@ -17,6 +19,8 @@ interface TransfersDrawerProps {
 
 export function TransfersDrawer({
   transfers,
+  localFiles,
+  onPlayFile,
   onPause,
   onResume,
   onCancel,
@@ -129,6 +133,8 @@ export function TransfersDrawer({
         >
           <TransfersView
             transfers={transfers}
+            localFiles={localFiles}
+            onPlayFile={onPlayFile}
             onPause={onPause}
             onResume={onResume}
             onCancel={onCancel}

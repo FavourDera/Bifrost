@@ -88,6 +88,7 @@ export interface TransferTask {
   id: string;
   direction: 'send' | 'receive';
   fileId: string;
+  localFileId?: string;
   fileName: string;
   fileSize: number;
   mimeType: string;

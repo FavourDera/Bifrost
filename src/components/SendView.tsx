@@ -1,30 +1,32 @@
 import {
   AlertTriangle,
-  ArrowLeft,
+  ArrowDownLeft,
+  ArrowUpRight,
   Check,
-  ChevronLeft,
-  ChevronRight,
-  Download,
   FileText,
   Film,
   FolderPlus,
+  History,
   Image,
   LayoutGrid,
   ListChecks,
   Music,
+  Play,
   Search,
   Send,
   Trash2,
-  Upload,
   X,
+  Upload,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { formatBytes, getFileBlob } from '../core/storage';
-import type { FileEntry, NativeDestinationFolder } from '../core/types';
+import { formatBytes, getFileBlob, resolveLocalFileForTransfer } from '../core/storage';
+import type { FileEntry, TransferTask } from '../core/types';
+import { FilePlayerModal, folderTypeIcon } from './FilePlayerModal';
+import { PlatformIcon } from './PlatformIcon';
 
 interface SendViewProps {
   localFiles: FileEntry[];
+  transferHistory: TransferTask[];
   selectedIds: Set<string>;
   isConnected: boolean;
   onToggleSelect: (id: string) => void;
@@ -33,6 +35,7 @@ interface SendViewProps {
   onSendFiles: (files: FileEntry[]) => void;
   onRequireConnection: (files: FileEntry[]) => void;
   onDeleteLocalFile: (file: FileEntry) => void;
+  onClearHistory: () => void;
 }
 
 const FOLDERS: {
@@ -47,23 +50,9 @@ const FOLDERS: {
   { id: 'Music', label: 'Music', icon: Music },
 ];
 
-function folderIcon(folder: NativeDestinationFolder, sizeClass = 'w-6 h-6') {
-  switch (folder) {
-    case 'Documents':
-      return <FileText className={`${sizeClass} text-sky-500`} />;
-    case 'Pictures':
-      return <Image className={`${sizeClass} text-emerald-500`} />;
-    case 'Videos':
-      return <Film className={`${sizeClass} text-violet-500`} />;
-    case 'Music':
-      return <Music className={`${sizeClass} text-amber-500`} />;
-    default:
-      return <Download className={`${sizeClass} text-[var(--accent-text)]`} />;
-  }
-}
-
 export function SendView({
   localFiles,
+  transferHistory,
   selectedIds,
   isConnected,
   onToggleSelect,
@@ -72,31 +61,30 @@ export function SendView({
   onSendFiles,
   onRequireConnection,
   onDeleteLocalFile,
+  onClearHistory,
 }: SendViewProps) {
   const [folderFilter, setFolderFilter] = useState<
-    'All' | 'Documents' | 'Pictures' | 'Videos' | 'Music'
+    'All' | 'Documents' | 'Pictures' | 'Videos' | 'Music' | 'History'
   >('All');
+  const [historyFilter, setHistoryFilter] = useState<'all' | 'receive' | 'send'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [openedFileId, setOpenedFileId] = useState<string | null>(null);
   const [swipeDir, setSwipeDir] = useState<1 | -1>(1);
   const [showSelectedModal, setShowSelectedModal] = useState(false);
   const [deleteConfirmFile, setDeleteConfirmFile] = useState<FileEntry | null>(null);
-
-  const [previewText, setPreviewText] = useState<string | null>(null);
-  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
-  const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
-  const [previewVideoUrl, setPreviewVideoUrl] = useState<string | null>(null);
+  const [historyNotice, setHistoryNotice] = useState<string | null>(null);
 
   const [cardThumbnails, setCardThumbnails] = useState<Record<string, string>>({});
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
 
   const filteredFiles = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return localFiles.filter((f) => {
-      if (folderFilter !== 'All' && f.folder !== folderFilter) return false;
+      if (folderFilter !== 'All' && folderFilter !== 'History' && f.folder !== folderFilter) {
+        return false;
+      }
       if (q && !f.name.toLowerCase().includes(q) && !f.folder.toLowerCase().includes(q)) {
         return false;
       }
@@ -104,56 +92,67 @@ export function SendView({
     });
   }, [folderFilter, localFiles, searchQuery]);
 
+  const filteredHistory = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return transferHistory.filter((t) => {
+      if (historyFilter !== 'all' && t.direction !== historyFilter) return false;
+      if (
+        q &&
+        !t.fileName.toLowerCase().includes(q) &&
+        !t.peerDeviceName.toLowerCase().includes(q) &&
+        !t.destinationFolder.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [historyFilter, searchQuery, transferHistory]);
+
+  const historyPlayableFiles = useMemo(() => {
+    const seen = new Set<string>();
+    const list: FileEntry[] = [];
+    for (const item of filteredHistory) {
+      const resolved = resolveLocalFileForTransfer(item, localFiles);
+      if (resolved && !seen.has(resolved.id)) {
+        seen.add(resolved.id);
+        list.push(resolved);
+      }
+    }
+    return list;
+  }, [filteredHistory, localFiles]);
+
+  const viewerFiles = folderFilter === 'History' ? historyPlayableFiles : filteredFiles;
+
   const openedIndex = useMemo(() => {
     if (!openedFileId) return -1;
-    return filteredFiles.findIndex((f) => f.id === openedFileId);
-  }, [filteredFiles, openedFileId]);
+    return viewerFiles.findIndex((f) => f.id === openedFileId);
+  }, [openedFileId, viewerFiles]);
 
   const openedFile = useMemo(() => {
     if (!openedFileId) return null;
-    if (openedIndex >= 0) return filteredFiles[openedIndex];
+    if (openedIndex >= 0) return viewerFiles[openedIndex];
     return localFiles.find((f) => f.id === openedFileId) || null;
-  }, [filteredFiles, localFiles, openedFileId, openedIndex]);
+  }, [localFiles, openedFileId, openedIndex, viewerFiles]);
 
   const hasPrev = openedIndex > 0;
-  const hasNext = openedIndex >= 0 && openedIndex < filteredFiles.length - 1;
+  const hasNext = openedIndex >= 0 && openedIndex < viewerFiles.length - 1;
 
   const goPrev = useCallback(() => {
     if (!hasPrev) return;
     setSwipeDir(-1);
-    setOpenedFileId(filteredFiles[openedIndex - 1].id);
-  }, [filteredFiles, hasPrev, openedIndex]);
+    setOpenedFileId(viewerFiles[openedIndex - 1].id);
+  }, [hasPrev, openedIndex, viewerFiles]);
 
   const goNext = useCallback(() => {
     if (!hasNext) return;
     setSwipeDir(1);
-    setOpenedFileId(filteredFiles[openedIndex + 1].id);
-  }, [filteredFiles, hasNext, openedIndex]);
+    setOpenedFileId(viewerFiles[openedIndex + 1].id);
+  }, [hasNext, openedIndex, viewerFiles]);
 
   const selectedFiles = useMemo(
     () => localFiles.filter((f) => selectedIds.has(f.id)),
     [localFiles, selectedIds]
   );
-
-  // Keyboard navigation when full-screen document viewer is open
-  useEffect(() => {
-    if (!openedFile) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (deleteConfirmFile) {
-          setDeleteConfirmFile(null);
-        } else {
-          setOpenedFileId(null);
-        }
-      } else if (!deleteConfirmFile && e.key === 'ArrowLeft') {
-        goPrev();
-      } else if (!deleteConfirmFile && e.key === 'ArrowRight') {
-        goNext();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deleteConfirmFile, goNext, goPrev, openedFile]);
 
   // Load lightweight image thumbnails for 9:16 image cards
   useEffect(() => {
@@ -180,54 +179,6 @@ export function SendView({
       createdUrls.forEach((u) => URL.revokeObjectURL(u));
     };
   }, [localFiles]);
-
-  // Load real blob preview / media stream when a document is tapped to open
-  useEffect(() => {
-    let active = true;
-    let objectUrl: string | null = null;
-    setPreviewText(null);
-    setPreviewImageUrl(null);
-    setPreviewAudioUrl(null);
-    setPreviewVideoUrl(null);
-
-    if (!openedFile || !openedFile.blobKey) {
-      return;
-    }
-
-    (async () => {
-      const blob = await getFileBlob(openedFile.blobKey!);
-      if (!active || !blob) return;
-
-      if (
-        openedFile.mimeType.startsWith('text/') ||
-        openedFile.mimeType === 'application/json' ||
-        /\.(txt|csv|md|json)$/i.test(openedFile.name)
-      ) {
-        const text = await blob.slice(0, 8192).text();
-        if (active) setPreviewText(text);
-      } else if (openedFile.mimeType.startsWith('image/')) {
-        objectUrl = URL.createObjectURL(blob);
-        if (active) setPreviewImageUrl(objectUrl);
-      } else if (
-        openedFile.mimeType.startsWith('audio/') ||
-        /\.(wav|mp3|flac|ogg)$/i.test(openedFile.name)
-      ) {
-        objectUrl = URL.createObjectURL(blob);
-        if (active) setPreviewAudioUrl(objectUrl);
-      } else if (
-        openedFile.mimeType.startsWith('video/') ||
-        /\.(webm|mp4|mov)$/i.test(openedFile.name)
-      ) {
-        objectUrl = URL.createObjectURL(blob);
-        if (active) setPreviewVideoUrl(objectUrl);
-      }
-    })();
-
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [openedFile]);
 
   const triggerSend = (files: FileEntry[]) => {
     if (files.length === 0) return;
@@ -302,8 +253,8 @@ export function SendView({
         </div>
       </div>
 
-      {/* Category Icon Buttons Left + Selected Icon Pinned to Right End Beneath Folder Button */}
-      <div className="flex items-center justify-between gap-3">
+      {/* Category Icon Buttons Left + History Button Right Next to Music + Selected Icon Pinned to Right End */}
+      <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           {FOLDERS.map((folder) => {
             const Icon = folder.icon;
@@ -312,7 +263,10 @@ export function SendView({
               <button
                 key={folder.id}
                 type="button"
-                onClick={() => setFolderFilter(folder.id)}
+                onClick={() => {
+                  setHistoryNotice(null);
+                  setFolderFilter(folder.id);
+                }}
                 aria-label={folder.label}
                 title={folder.label}
                 aria-pressed={active}
@@ -326,6 +280,30 @@ export function SendView({
               </button>
             );
           })}
+
+          {/* History Icon Button right next to Music */}
+          <button
+            type="button"
+            onClick={() => {
+              setHistoryNotice(null);
+              setFolderFilter((prev) => (prev === 'History' ? 'All' : 'History'));
+            }}
+            aria-label="History"
+            title="Transfer History"
+            aria-pressed={folderFilter === 'History'}
+            className={`relative w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+              folderFilter === 'History'
+                ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border border-[var(--border-subtle)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+            }`}
+          >
+            <History className="w-4 h-4" />
+            {transferHistory.length > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-[10px] font-mono tabular-nums text-[var(--accent-text)] flex items-center justify-center">
+                {transferHistory.length}
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Selected Icon Button at Right End Beneath Folder */}
@@ -356,13 +334,174 @@ export function SendView({
           type="text"
           value={searchQuery}
           onChange={(e) => setSearchQuery(e.target.value)}
-          placeholder="Search files..."
+          placeholder={folderFilter === 'History' ? 'Search history or device...' : 'Search files...'}
           className="w-full rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] pl-9 pr-4 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
         />
       </div>
 
-      {/* Unobstructed Downward-Scrollable 9:16 TikTok-Style Document Grid */}
-      {filteredFiles.length === 0 ? (
+      {/* Transfer History View OR Unobstructed Downward-Scrollable 9:16 Document Grid */}
+      {folderFilter === 'History' ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)]">
+              {(
+                [
+                  { id: 'all', label: `All (${transferHistory.length})` },
+                  {
+                    id: 'receive',
+                    label: `Received (${transferHistory.filter((t) => t.direction === 'receive').length})`,
+                  },
+                  {
+                    id: 'send',
+                    label: `Sent (${transferHistory.filter((t) => t.direction === 'send').length})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setHistoryFilter(tab.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-full transition-colors whitespace-nowrap ${
+                    historyFilter === tab.id
+                      ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {transferHistory.length > 0 && (
+              <button
+                type="button"
+                onClick={onClearHistory}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[var(--text-primary)] bg-[var(--bg-surface)] hover:bg-[var(--bg-subtle)] rounded-full border border-[var(--border-subtle)] transition-colors"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear History
+              </button>
+            )}
+          </div>
+
+          {historyNotice && (
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] px-4 py-2.5 text-xs text-[var(--text-secondary)]">
+              <span>{historyNotice}</span>
+              <button
+                type="button"
+                onClick={() => setHistoryNotice(null)}
+                className="p-1 rounded-full hover:text-[var(--text-primary)]"
+                aria-label="Dismiss message"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {filteredHistory.length === 0 ? (
+            <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-12 text-center space-y-3">
+              <div className="mx-auto w-11 h-11 rounded-full bg-[var(--bg-subtle)] text-[var(--text-secondary)] flex items-center justify-center">
+                <History className="w-4 h-4" />
+              </div>
+              <p className="text-sm font-medium text-[var(--text-primary)]">No transfer history yet</p>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Files you send and receive appear here with the connected device name and instant playback.
+              </p>
+            </div>
+          ) : (
+            <div
+              role="list"
+              aria-label="Sent and received transfer history"
+              className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden"
+            >
+              {filteredHistory.map((item) => {
+                const playableFile = resolveLocalFileForTransfer(item, localFiles);
+                const isReceive = item.direction === 'receive';
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="listitem"
+                    onClick={() => {
+                      if (playableFile) {
+                        setHistoryNotice(null);
+                        setOpenedFileId(playableFile.id);
+                      } else {
+                        setHistoryNotice(
+                          `"${item.fileName}" is no longer stored on this device.`
+                        );
+                      }
+                    }}
+                    className={`w-full px-4 sm:px-5 py-4 flex items-center justify-between gap-4 text-left transition-colors ${
+                      playableFile
+                        ? 'hover:bg-[var(--bg-subtle)] cursor-pointer'
+                        : 'opacity-70 cursor-not-allowed'
+                    }`}
+                  >
+                    <div className="flex items-center gap-3.5 min-w-0">
+                      <div
+                        className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
+                          isReceive
+                            ? 'bg-emerald-500/15 text-emerald-500'
+                            : 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                        }`}
+                      >
+                        {isReceive ? (
+                          <ArrowDownLeft className="w-4 h-4" />
+                        ) : (
+                          <ArrowUpRight className="w-4 h-4" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0 space-y-1">
+                        <p className="text-sm font-medium text-[var(--text-primary)] truncate">
+                          {item.fileName}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--text-secondary)]">
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              isReceive ? 'text-emerald-500' : 'text-[var(--accent-text)]'
+                            }`}
+                          >
+                            <PlatformIcon platform={item.peerPlatform} className="w-3.5 h-3.5" />
+                            {isReceive
+                              ? `Received from ${item.peerDeviceName}`
+                              : `Sent to ${item.peerDeviceName}`}
+                          </span>
+                          <span className="font-mono tabular-nums">
+                            · {item.destinationFolder} · {formatBytes(item.fileSize)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="hidden sm:inline text-[11px] text-[var(--text-muted)] font-mono tabular-nums">
+                        {new Date(item.updatedAt).toLocaleString([], {
+                          month: 'short',
+                          day: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                      </span>
+                      <span
+                        className={`w-9 h-9 rounded-full flex items-center justify-center border transition-colors ${
+                          playableFile
+                            ? 'bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--accent-text)]'
+                            : 'bg-[var(--bg-canvas)] border-[var(--border-subtle)] text-[var(--text-muted)]'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : filteredFiles.length === 0 ? (
         <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-12 text-center text-xs text-[var(--text-secondary)]">
           No files in {folderFilter}.
         </div>
@@ -402,7 +541,7 @@ export function SendView({
                   ) : (
                     <div className="flex-1 flex items-center justify-center">
                       <div className="w-14 h-14 rounded-full bg-[var(--bg-canvas)] border border-[var(--border-subtle)] flex items-center justify-center">
-                        {folderIcon(file.folder, 'w-6 h-6')}
+                        {folderTypeIcon(file.folder, 'w-6 h-6')}
                       </div>
                     </div>
                   )}
@@ -448,238 +587,27 @@ export function SendView({
         </div>
       )}
 
-      {/* Full-Screen Swipeable Document Viewer (covers entire screen & bottom nav buttons) */}
+      {/* Full-Screen Swipeable Document & Media Player (covers entire screen & bottom nav buttons) */}
       {openedFile && (
-        <div
-          className="fixed inset-0 z-50 bg-[var(--bg-canvas)] flex flex-col"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="doc-open-title"
-          onTouchStart={(e) => {
-            const t = e.changedTouches[0];
-            if (t) touchStartRef.current = { x: t.clientX, y: t.clientY };
+        <FilePlayerModal
+          file={openedFile}
+          subtitleExtra={openedIndex >= 0 ? `${openedIndex + 1}/${viewerFiles.length}` : undefined}
+          swipeDir={swipeDir}
+          hasPrev={hasPrev}
+          hasNext={hasNext}
+          onPrev={goPrev}
+          onNext={goNext}
+          isSelected={selectedIds.has(openedFile.id)}
+          onToggleSelect={() => onToggleSelect(openedFile.id)}
+          onDelete={() => setDeleteConfirmFile(openedFile)}
+          onSend={() => {
+            const target = openedFile;
+            setOpenedFileId(null);
+            triggerSend([target]);
           }}
-          onTouchEnd={(e) => {
-            const start = touchStartRef.current;
-            const t = e.changedTouches[0];
-            touchStartRef.current = null;
-            if (!start || !t) return;
-            const dx = t.clientX - start.x;
-            const dy = t.clientY - start.y;
-            if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.15) {
-              if (dx < 0) goNext();
-              else goPrev();
-            }
-          }}
-        >
-          {/* Full-screen Top Bar */}
-          <div className="px-5 sm:px-8 h-14 border-b border-[var(--border-subtle)] flex items-center justify-between gap-4 shrink-0">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] flex items-center justify-center shrink-0">
-                {folderIcon(openedFile.folder, 'w-4 h-4')}
-              </div>
-              <div className="min-w-0">
-                <h2
-                  id="doc-open-title"
-                  className="text-sm sm:text-base font-semibold text-[var(--text-primary)] truncate"
-                >
-                  {openedFile.name}
-                </h2>
-                <p className="text-[11px] text-[var(--text-secondary)] font-mono tabular-nums truncate">
-                  {openedFile.folder} · {formatBytes(openedFile.size)}
-                  {openedIndex >= 0 ? ` · ${openedIndex + 1}/${filteredFiles.length}` : ''}
-                </p>
-              </div>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setOpenedFileId(null)}
-              className="p-2 rounded-full text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors shrink-0"
-              aria-label="Close document"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-
-          {/* Center Frame: Stationary Prev/Next Buttons at Frame Edges with Document Centered Between Them */}
-          <div
-            className="flex-1 flex items-center justify-between gap-2 sm:gap-5 px-2 sm:px-6 py-4 overflow-hidden"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) setOpenedFileId(null);
-            }}
-          >
-            <button
-              type="button"
-              disabled={!hasPrev}
-              onClick={goPrev}
-              aria-label="Previous document"
-              title="Previous"
-              className="w-10 h-10 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-20 flex items-center justify-center shrink-0 transition-colors"
-            >
-              <ChevronLeft className="w-5 h-5" />
-            </button>
-
-            <div
-              className="flex-1 min-w-0 max-h-full overflow-y-auto flex items-center justify-center"
-              onClick={(e) => {
-                if (e.target === e.currentTarget) setOpenedFileId(null);
-              }}
-            >
-              <AnimatePresence mode="wait" custom={swipeDir}>
-                <motion.div
-                  key={openedFile.id}
-                  custom={swipeDir}
-                  initial={{ opacity: 0, x: swipeDir * 40 }}
-                  animate={{ opacity: 1, x: 0 }}
-                  exit={{ opacity: 0, x: swipeDir * -40 }}
-                  transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                  className="w-full max-w-2xl space-y-4"
-                >
-                  {previewText !== null && (
-                    <pre className="max-h-[64vh] overflow-auto rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-5 text-xs sm:text-sm font-mono text-[var(--text-primary)] whitespace-pre-wrap">
-                      {previewText}
-                    </pre>
-                  )}
-
-                  {previewImageUrl && (
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex items-center justify-center">
-                      <img
-                        src={previewImageUrl}
-                        alt={openedFile.name}
-                        referrerPolicy="no-referrer"
-                        className="max-h-[65vh] rounded-xl object-contain"
-                      />
-                    </div>
-                  )}
-
-                  {previewAudioUrl && (
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 space-y-4">
-                      <div className="flex items-center gap-3 text-sm text-[var(--text-primary)]">
-                        <span className="w-11 h-11 rounded-full bg-amber-500/15 text-amber-500 flex items-center justify-center">
-                          <Music className="w-5 h-5" />
-                        </span>
-                        <div className="min-w-0">
-                          <p className="font-medium truncate">{openedFile.name}</p>
-                          <p className="text-xs text-[var(--text-secondary)]">Audio Track</p>
-                        </div>
-                      </div>
-                      <audio controls src={previewAudioUrl} className="w-full" />
-                    </div>
-                  )}
-
-                  {previewVideoUrl && (
-                    <div className="rounded-2xl bg-black border border-[var(--border-subtle)] overflow-hidden flex items-center justify-center">
-                      <video
-                        controls
-                        playsInline
-                        loop
-                        src={previewVideoUrl}
-                        className="w-full max-h-[65vh] object-contain"
-                      />
-                    </div>
-                  )}
-
-                  {previewText === null &&
-                    !previewImageUrl &&
-                    !previewAudioUrl &&
-                    !previewVideoUrl && (
-                      <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-6 space-y-2.5 text-xs">
-                        <div className="flex items-center justify-between gap-4">
-                          <span className="text-[var(--text-secondary)]">Type</span>
-                          <span className="font-mono text-[var(--text-primary)] truncate">
-                            {openedFile.mimeType}
-                          </span>
-                        </div>
-                        {openedFile.sha256 && (
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="text-[var(--text-secondary)] shrink-0">SHA-256</span>
-                            <span className="font-mono tabular-nums text-[var(--accent-text)] truncate">
-                              {openedFile.sha256}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                  {openedFile.executable && (
-                    <p className="flex items-center gap-2 text-xs text-amber-500">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      Executable file — BIFROST transfers files safely and never executes them.
-                    </p>
-                  )}
-                </motion.div>
-              </AnimatePresence>
-            </div>
-
-            <button
-              type="button"
-              disabled={!hasNext}
-              onClick={goNext}
-              aria-label="Next document"
-              title="Next"
-              className="w-10 h-10 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-20 flex items-center justify-center shrink-0 transition-colors"
-            >
-              <ChevronRight className="w-5 h-5" />
-            </button>
-          </div>
-
-          {/* Full-Screen Bottom Icon Bar (covering main navigation dock): Faint Back, Select, Delete, Send */}
-          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/95 backdrop-blur-md px-5 sm:px-8 py-4 shrink-0">
-            <div className="max-w-2xl mx-auto flex items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => setOpenedFileId(null)}
-                aria-label="Back"
-                title="Back"
-                className="w-11 h-11 rounded-full flex items-center justify-center text-[var(--text-secondary)]/60 hover:text-[var(--text-primary)] hover:bg-[var(--bg-surface)] transition-colors"
-              >
-                <ArrowLeft className="w-5 h-5" />
-              </button>
-
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => onToggleSelect(openedFile.id)}
-                  aria-label={selectedIds.has(openedFile.id) ? 'Deselect' : 'Select'}
-                  title={selectedIds.has(openedFile.id) ? 'Deselect' : 'Select'}
-                  aria-pressed={selectedIds.has(openedFile.id)}
-                  className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors ${
-                    selectedIds.has(openedFile.id)
-                      ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
-                      : 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-subtle)]'
-                  }`}
-                >
-                  <Check className="w-4 h-4" strokeWidth={2.4} />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setDeleteConfirmFile(openedFile)}
-                  aria-label="Delete"
-                  title="Delete"
-                  className="w-11 h-11 rounded-full flex items-center justify-center text-red-500 bg-red-500/10 hover:bg-red-500/20 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = openedFile;
-                    setOpenedFileId(null);
-                    triggerSend([target]);
-                  }}
-                  aria-label="Send"
-                  title="Send"
-                  className="w-11 h-11 rounded-full flex items-center justify-center bg-[var(--accent)] text-[var(--accent-fg)] hover:bg-[var(--accent-hover)] transition-colors"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
+          onClose={() => setOpenedFileId(null)}
+          disableEscapeClose={Boolean(deleteConfirmFile)}
+        />
       )}
 
       {/* Delete Confirmation Modal (backdrop click closes) */}
@@ -782,7 +710,7 @@ export function SendView({
                     className="px-3.5 py-2.5 flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      {folderIcon(file.folder, 'w-4 h-4')}
+                      {folderTypeIcon(file.folder, 'w-4 h-4')}
                       <div className="min-w-0">
                         <p className="text-xs font-medium text-[var(--text-primary)] truncate">
                           {file.name}
